@@ -324,6 +324,14 @@ class RelayRuntime:
                         },
                         allow_closing=True,
                     )
+                except RuntimeError as exc:
+                    if "not at the top of the stack" in str(exc):
+                        # Known imbalance (#sentinel-2026-08-02): session is
+                        # closing anyway; the orphaned native scopes die with
+                        # the abandoned stack. One line, not a traceback.
+                        failures.append("session scope close skipped: imbalanced scope stack (orphaned scopes abandoned)")
+                    else:
+                        failures.append(f"session scope close failed: {exc}")
                 except Exception as exc:
                     failures.append(f"session scope close failed: {exc}")
         try:
@@ -695,6 +703,45 @@ class RelaySessionCoordinator:
                                     RUNTIME_INSTANCE_KEY: lease.host.runtime_id,
                                 },
                             )
+                        except RuntimeError as exc:
+                            _msg = str(exc)
+                            if "not at the top of the stack" in _msg:
+                                # Known imbalance (#sentinel-2026-08-02): an
+                                # unclosed logical-call or subagent scope from an
+                                # aborted/superseded stream sits above the turn
+                                # handle. The native stack has no peek API, so
+                                # the imbalanced stack cannot be drained
+                                # surgically. Invalidate the session scope: the
+                                # next ensure_session() re-pushes a fresh SESSION
+                                # scope on a fresh stack, ending the cascade of
+                                # repeat failures. Trace spans for the
+                                # imbalanced turn are lost (they were anyway).
+                                if lease.session is not None:
+                                    lease.session.handle = None
+                                    lease.session.context = None
+                                logger.info(
+                                    "Hermes Relay scope stack imbalance in session %s; session scope reset",
+                                    getattr(lease.session, "session_id", "?"),
+                                )
+                            elif (
+                                "scope handle not found" in _msg
+                                or "session context is unavailable" in _msg
+                                or "session is closing" in _msg
+                            ):
+                                # Cascade tail of the same reset (#sentinel-2026-08-02b):
+                                # the session scope was invalidated/replaced, so
+                                # this turn's handle no longer exists on the live
+                                # stack — there is nothing to pop. The trace span
+                                # was already lost at reset time. Not actionable;
+                                # info, not a 44/day warning cascade.
+                                logger.info(
+                                    "Hermes Relay turn finalization skipped (scope already reset): %s",
+                                    _msg,
+                                )
+                            else:
+                                logger.warning(
+                                    "Hermes Relay turn finalization failed", exc_info=True
+                                )
                         except Exception:
                             logger.warning(
                                 "Hermes Relay turn finalization failed", exc_info=True
