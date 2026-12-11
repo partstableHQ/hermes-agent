@@ -101,6 +101,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             ],
             "skipped_unassigned": res.skipped_unassigned,
             "skipped_nonspawnable": res.skipped_nonspawnable,
+            "auto_blocked_unknown_assignee": res.auto_blocked_unknown_assignee,
             "skipped_per_profile_capped": [
                 {"task_id": tid, "assignee": who, "current": current}
                 for (tid, who, current) in res.skipped_per_profile_capped
@@ -113,6 +114,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "rate_limited": res.rate_limited,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
+            "spawn_budget_blocker": res.spawn_budget_blocker,
+            "capacity_hold": res.capacity_hold,
+            "capacity_guard_stale": res.capacity_guard_stale,
+            "capacity_hold_deferred": res.capacity_hold_deferred,
         }, ascii=True)
         return 0
     print(f"Reclaimed:    {res.reclaimed}")
@@ -146,6 +151,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
             f"{', '.join(res.skipped_nonspawnable)}"
         )
+    if res.auto_blocked_unknown_assignee:
+        print(
+            f"Auto-blocked (unknown assignee, operator-actionable — reassign or archive): "
+            f"{', '.join(res.auto_blocked_unknown_assignee)}"
+        )
     for tid, reason in res.respawn_guarded:
         print(f"Guarded ({reason}): {tid}")
     if res.rate_limited:
@@ -154,6 +164,21 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print("Skipped: another dispatcher holds this board's lock (no writes this tick)")
     if res.memory_pressure:
         print(f"Memory pressure {res.memory_pressure}: new workers restricted this tick")
+    if res.spawn_budget_blocker:
+        print(
+            f"Deferred (no spawn this tick): {res.spawn_budget_blocker} — "
+            f"ready cards stay queued and appear in NO spawned/skipped list"
+        )
+    if res.capacity_hold:
+        print(
+            f"Capacity hold ACTIVE ({res.capacity_hold}): "
+            f"{len(res.capacity_hold_deferred)} below p80 deferred this tick"
+        )
+    if res.capacity_guard_stale:
+        print(
+            "Capacity guard stale: dispatch-hold.json not refreshing — "
+            "check sentinel-capacity-guard schedule"
+        )
     return 0
 
 

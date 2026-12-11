@@ -2869,6 +2869,11 @@ def _pre_compress_memory_context(agent: Any, messages: list, checkpoint_required
     # A detached review/side-question fork (no memory manager, session DB or persistence) cannot checkpoint by design.
     if checkpoint_required and getattr(agent, "_persist_disabled", False) and memory_manager is None:
         checkpoint_required = getattr(agent, "_session_db", None) is not None
+    # LOCAL PATCH tony-lean 2026-11-04 (CEO: builders keep working, enterprise way): delegated builders run
+    # skip_memory=True, so they have no memory provider by design; their durable checkpoint is git
+    # (commit+push every step) + a handoff file. Exempt them; the orchestrator (depth 0) stays fail-closed.
+    if checkpoint_required and memory_manager is None and getattr(agent, "_delegate_depth", 0) >= 1:
+        checkpoint_required = False
     if checkpoint_required:
         supports_checkpoint = getattr(memory_manager, "supports_pre_compress_checkpoint", None)
         if memory_manager is None or not callable(supports_checkpoint):

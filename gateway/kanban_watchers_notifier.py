@@ -746,6 +746,14 @@ class _KanbanNotification:
         return True
 
     async def deliver(self) -> None:
+        # An archived task is closed: never ping about it again. Remaining claimed
+        # events (typically a crash/gave_up backlog replayed by rewind-on-failure)
+        # drain silently — advance the cursor, drop the subscription, deliver nothing.
+        if self.task and self.task.status == "archived":
+            await self.advance()
+            await self.unsub()
+            self.clear_failures()
+            return
         try:
             self.plat = self.platform_cls(self.platform_str)
         except ValueError:

@@ -86,6 +86,7 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
         if job := start_gateway_job(command, env=env, cwd=root, log_path=logs / "gateway-stdio.log",
                                     deadline=deadline):
             return job
+    command, env = lane_gateway_scope_spawn(command, env, home)
     try:
         with (logs / "gateway-stdio.log").open("ab", buffering=0) as output:
             remaining(deadline)
@@ -96,6 +97,86 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
     except OSError as exc:
         reason = "windows_breakaway_unavailable" if sys.platform == "win32" else "spawn_failed"
         raise RuntimeStartError(reason) from exc
+
+
+# A process inside one of these transient units is a disposable child (kanban run, background
+# executor): its scope carries a per-run MemoryMax and the host DefaultOOMPolicy=stop, so one OOM
+# kill there stops the WHOLE scope. A gateway daemon auto-started from inside it must never share
+# that fate — it serves every other in-flight worker of its profile.
+_DISPOSABLE_SCOPE_PREFIXES = ("hermes-worker-",)
+LANE_GATEWAY_UNIT_PREFIX = "hermes-lane-gateway-"
+_LANE_GATEWAY_MEMORY_ENV = "HERMES_LANE_GATEWAY_MEMORY_MAX_MB"
+
+
+def _own_cgroup_leaf(proc_cgroup: Path = Path("/proc/self/cgroup")) -> str:
+    try:
+        for line in proc_cgroup.read_text(encoding="utf-8").splitlines():
+            if line.startswith("0::"):
+                return line.partition("::")[2].rstrip("/").rpartition("/")[2]
+    except OSError:
+        pass
+    return ""
+
+
+def in_disposable_scope(proc_cgroup: Path = Path("/proc/self/cgroup")) -> bool:
+    """Whether this process sits in a disposable per-run scope (``hermes-worker-*.scope``)."""
+    leaf = _own_cgroup_leaf(proc_cgroup)
+    return leaf.endswith(".scope") and leaf.startswith(_DISPOSABLE_SCOPE_PREFIXES)
+
+
+def _lane_gateway_memory_max() -> str:
+    """Budget for a lane gateway's own scope: the gateway plus every tool child it runs (builds,
+    vitest, tsc). ``HERMES_LANE_GATEWAY_MEMORY_MAX_MB`` overrides; default half of physical RAM —
+    bounded, but never the 4G per-run cap that full-suite builds outgrow."""
+    override = os.environ.get(_LANE_GATEWAY_MEMORY_ENV, "").strip()
+    if override.isdigit() and int(override) >= 256:
+        return str(int(override) * 1024 * 1024)
+    try:
+        return str(int(os.sysconf("SC_PHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE")) // 2)
+    except (OSError, ValueError, TypeError):
+        return "infinity"
+
+
+def lane_gateway_scope_spawn(command: list[str], env: dict[str, str],
+                             home: Path) -> tuple[list[str], dict[str, str]]:
+    """Re-home a gateway auto-started from inside a disposable run scope into its own
+    ``hermes-lane-gateway-<profile>-<pid>.scope`` (t_2b819f9e). Otherwise the gateway joins the
+    run scope's cgroup and that scope's OOM stop SIGTERMs it, EOF-ing every in-flight worker.
+
+    The lane scope sets ``OOMPolicy=continue``: an OOM kill of a tool child (vitest/tsc) inside it
+    kills only that child, never stops the scope (systemd >= 253; probed live on 255).
+    Outside a disposable scope, or without a usable ``systemd-run --user``, the command is
+    returned unchanged (prior behaviour) with a warning in the degraded case.
+    """
+    if not sys.platform.startswith("linux") or not in_disposable_scope():
+        return command, env
+    import logging
+    import shutil
+    log = logging.getLogger(__name__)
+    try:
+        import tools.process_registry as registry
+        available = registry._systemd_run_user_scope_available()
+        no_expand = registry._SYSTEMD_RUN_NO_EXPAND  # read AFTER the probe: it may downgrade it
+        bus_env = registry.systemd_user_bus_env
+        binary = shutil.which("systemd-run")
+    except Exception as exc:  # pragma: no cover - defensive
+        log.warning("lane gateway scope unavailable (%s); gateway shares the run scope", exc)
+        return command, env
+    if not (available and binary):
+        log.warning("lane gateway scope unavailable (no systemd-run --user); gateway for %s "
+                    "shares the run scope and dies with it on OOM", home.name)
+        return command, env
+    profile = "".join(c if c.isalnum() or c in "-_" else "_" for c in home.name) or "default"
+    import time
+    unit = f"{LANE_GATEWAY_UNIT_PREFIX}{profile}-{os.getpid()}-{int(time.time())}"
+    scoped = [binary, "--user", "--scope", "--quiet",
+              *(["--expand-environment=no"] if no_expand else []),
+              "--unit", unit, "--collect",
+              "--property", "MemoryAccounting=yes",
+              "--property", f"MemoryMax={_lane_gateway_memory_max()}",
+              "--property", "OOMPolicy=continue",
+              "--", *command]
+    return scoped, bus_env(env)
 
 
 def start_detached_replacement(profile_home: Path, *, force: bool = False) -> int:
