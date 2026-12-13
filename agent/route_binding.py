@@ -60,6 +60,109 @@ def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str,
     return RouteEntryClient(client, model, api_mode_explicit, api_mode, choice if client is not None else None)
 
 
+class CrossVendorRouteMismatchError(RuntimeError):
+    """Raised instead of letting a request go out when ``agent.model``/``provider``/
+    ``base_url`` disagree with the live transport (``agent.client`` / ``_client_kwargs``)
+    about which vendor it is talking to. This is the fail-fast backstop for the
+    "poison retry" class of bug: a half-finished route swap that left the agent's
+    declared identity pointing at one vendor while its actual connection still dials
+    another produces a raw, confusing 404 if the request is sent anyway. Surfacing a
+    named error here instead is defense-in-depth alongside the atomic swap/rollback in
+    :func:`bind_route_entry` — this should never fire once that rollback is in place,
+    but any future code path that mutates identity and transport in separate steps
+    would trip it rather than silently cross-wiring a vendor's model name onto another
+    vendor's endpoint."""
+
+
+def assert_route_identity_consistent(agent: Any) -> None:
+    """Fail fast with a clear error when the declared route (``provider``/``model``/
+    ``base_url``) and the live OpenAI-wire transport (``_client_kwargs``) have drifted
+    apart — the shape of the cross-vendor "poison retry" bug. No-op for api modes
+    without a simple single ``base_url``/``api_key`` pair (anthropic_messages has its
+    own ``_anthropic_base_url`` carrier, bedrock/MoA have no per-request base_url at all)."""
+    if getattr(agent, "api_mode", None) != "chat_completions":
+        return
+    client_kwargs = getattr(agent, "_client_kwargs", None)
+    if not isinstance(client_kwargs, dict) or not client_kwargs:
+        return  # never bound yet (e.g. a bare test double) — nothing to compare against
+    kw_base_url = client_kwargs.get("base_url")
+    agent_base_url = getattr(agent, "base_url", None)
+    if kw_base_url is None or agent_base_url is None:
+        return
+    from hermes_cli.route_identity import normalize_route_base_url
+    if normalize_route_base_url(str(kw_base_url)) != normalize_route_base_url(str(agent_base_url)):
+        raise CrossVendorRouteMismatchError(
+            f"cross-vendor retry mismatch: agent is declared as {agent.provider}/{agent.model} "
+            f"at {agent_base_url!r}, but its live client is still wired to {kw_base_url!r} "
+            "— refusing to send a request that would leak one vendor's model name onto "
+            "another vendor's endpoint. This indicates a route swap failed partway through; "
+            "retry should fall back or restore cleanly instead of reaching this check."
+        )
+
+
+def _snapshot_route_runtime(agent: Any) -> dict[str, Any]:
+    """Capture every attribute :func:`bind_route_entry` mutates, so a swap that raises
+    partway through can be rolled back to an exactly self-consistent prior state (identity
+    and live transport restored together, never just one half of the pair)."""
+    return {
+        "model": agent.model, "provider": agent.provider,
+        "requested_provider": getattr(agent, "requested_provider", agent.provider),
+        "base_url": agent.base_url, "api_mode": agent.api_mode,
+        "api_key": getattr(agent, "api_key", None),
+        "reasoning_echo_flag": getattr(agent, "_reasoning_echo_flag", False),
+        "explicit_route_api_key": getattr(agent, "_explicit_route_api_key", None),
+        "explicit_route_entry": getattr(agent, "_explicit_route_entry", None),
+        "config_context_length": getattr(agent, "_config_context_length", None),
+        "fallback_activated": getattr(agent, "_fallback_activated", False),
+        "route_pool_choice": getattr(agent, "_route_pool_choice", None),
+        "credential_pool": getattr(agent, "_credential_pool", None),
+        "credential_pool_entry_id": getattr(agent, "_credential_pool_entry_id", None),
+        "client": getattr(agent, "client", None),
+        "client_kwargs": dict(getattr(agent, "_client_kwargs", {}) or {}),
+        "anthropic_client": getattr(agent, "_anthropic_client", None),
+        "anthropic_api_key": getattr(agent, "_anthropic_api_key", None),
+        "anthropic_base_url": getattr(agent, "_anthropic_base_url", None),
+        "is_anthropic_oauth": getattr(agent, "_is_anthropic_oauth", None),
+        "use_prompt_caching": getattr(agent, "_use_prompt_caching", None),
+        "use_native_cache_layout": getattr(agent, "_use_native_cache_layout", None),
+        "runtime_capabilities": getattr(agent, "runtime_capabilities", None),
+    }
+
+
+def _restore_route_runtime(agent: Any, snap: dict[str, Any]) -> None:
+    """Put every field :func:`_snapshot_route_runtime` captured back exactly as it was.
+    Restores identity (model/provider/base_url/api_mode/api_key) ATOMICALLY with the live
+    transport (client/_client_kwargs/anthropic client) so the two can never disagree about
+    which vendor they talk to after a failed swap — the caller (``try_activate_fallback``)
+    is then free to log the failure and try the next candidate, or give up, from a clean
+    state instead of a half-swapped one."""
+    agent.model, agent.provider = snap["model"], snap["provider"]
+    agent.requested_provider = snap["requested_provider"]
+    agent.base_url, agent.api_mode = snap["base_url"], snap["api_mode"]
+    agent.api_key = snap["api_key"]
+    agent._reasoning_echo_flag = snap["reasoning_echo_flag"]
+    agent._explicit_route_api_key = snap["explicit_route_api_key"]
+    agent._explicit_route_entry = snap["explicit_route_entry"]
+    agent._config_context_length = snap["config_context_length"]
+    agent._fallback_activated = snap["fallback_activated"]
+    agent._route_pool_choice = snap["route_pool_choice"]
+    agent._credential_pool = snap["credential_pool"]
+    agent._credential_pool_entry_id = snap["credential_pool_entry_id"]
+    agent.client = snap["client"]
+    agent._client_kwargs = dict(snap["client_kwargs"])
+    agent._anthropic_client = snap["anthropic_client"]
+    agent._anthropic_api_key = snap["anthropic_api_key"]
+    agent._anthropic_base_url = snap["anthropic_base_url"]
+    agent._is_anthropic_oauth = snap["is_anthropic_oauth"]
+    agent._use_prompt_caching = snap["use_prompt_caching"]
+    agent._use_native_cache_layout = snap["use_native_cache_layout"]
+    agent.runtime_capabilities = snap["runtime_capabilities"]
+    if hasattr(agent, "_transport_cache"):
+        agent._transport_cache.clear()
+    from agent.route_verdicts import reset_route_verdicts
+    reset_route_verdicts(agent)
+
+
 def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: str, *,
                      commit_pool_choice: bool = True) -> Optional[tuple[str, str]]:
     """Swap ``agent`` onto ``entry`` (a fallback-chain-shaped dict). Returns ``(old_model,
@@ -92,43 +195,58 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     from agent.route_verdicts import reset_route_verdicts, save_primary_route_verdicts
     save_primary_route_verdicts(agent)  # before the swap: stamped with the endpoint that earned them
     old_model, old_provider, old_base_url = agent.model, agent.provider, agent.base_url
-    # Remember an explicitly configured key so the pre-request Anthropic refresh does not replace it.
-    from hermes_cli.fallback_config import resolve_entry_api_key
-    agent._explicit_route_api_key = resolve_entry_api_key(entry) or None
-    agent._explicit_route_entry = entry  # its key_env is re-read on refresh, so a rotated key follows
-    # Clear the per-config context_length override so the new model's own context window is
-    # resolved instead of the previous model's stale value (#22387).
-    agent._config_context_length = None
-    agent.model, agent.provider, agent.requested_provider = model, provider, provider
-    agent.base_url, agent.api_mode = base_url, api_mode
-    # reasoning_content echo opt-in travels with the active provider; restore_primary_runtime reverts it.
-    agent._reasoning_echo_flag = bool(entry.get("reasoning_echo", False))
-    if hasattr(agent, "_transport_cache"):
-        agent._transport_cache.clear()
-    reset_route_verdicts(agent)
-    agent._fallback_activated = True
+    # Full pre-swap snapshot (#poison-retry): everything below this point is mutated in
+    # separate steps (identity attrs, then credential pool, then the client/_client_kwargs
+    # that actually carry the request). If any step after the identity assignment raises,
+    # the caller's except-and-try-next-candidate (chat_completion_helpers.try_activate_fallback)
+    # must never see a half-swapped agent whose declared model/provider says the NEW vendor
+    # while its live client/_client_kwargs still dial the OLD vendor's real endpoint — that
+    # mismatch is exactly the cross-vendor "poison retry" (new model name sent over the old
+    # connection, e.g. a GLM model name reaching a still-bound Google endpoint) that produces
+    # a raw 404 instead of a clean retry/fallback. Restoring this snapshot on failure keeps
+    # the agent's identity and transport atomic as a pair.
+    _pre_swap_snapshot = _snapshot_route_runtime(agent)
+    try:
+        # Remember an explicitly configured key so the pre-request Anthropic refresh does not replace it.
+        from hermes_cli.fallback_config import resolve_entry_api_key
+        agent._explicit_route_api_key = resolve_entry_api_key(entry) or None
+        agent._explicit_route_entry = entry  # its key_env is re-read on refresh, so a rotated key follows
+        # Clear the per-config context_length override so the new model's own context window is
+        # resolved instead of the previous model's stale value (#22387).
+        agent._config_context_length = None
+        agent.model, agent.provider, agent.requested_provider = model, provider, provider
+        agent.base_url, agent.api_mode = base_url, api_mode
+        # reasoning_content echo opt-in travels with the active provider; restore_primary_runtime reverts it.
+        agent._reasoning_echo_flag = bool(entry.get("reasoning_echo", False))
+        if hasattr(agent, "_transport_cache"):
+            agent._transport_cache.clear()
+        reset_route_verdicts(agent)
+        agent._fallback_activated = True
 
-    choice = agent._route_pool_choice = route.pool_choice
-    _rebind_fallback_credential_pool(agent, provider, model, choice.pool if choice is not None else None)
-    if provider == "moa":
-        from agent.moa_loop import bind_moa_runtime
-        bind_moa_runtime(agent, model)
-    else:
-        from agent.client_lifecycle import _swap_fallback_clients
-        _swap_fallback_clients(agent, client, provider, model, base_url, api_mode)
+        choice = agent._route_pool_choice = route.pool_choice
+        _rebind_fallback_credential_pool(agent, provider, model, choice.pool if choice is not None else None)
+        if provider == "moa":
+            from agent.moa_loop import bind_moa_runtime
+            bind_moa_runtime(agent, model)
+        else:
+            from agent.client_lifecycle import _swap_fallback_clients
+            _swap_fallback_clients(agent, client, provider, model, base_url, api_mode)
 
-    from agent.agent_runtime_helpers import sync_credential_pool_entry_id
-    sync_credential_pool_entry_id(agent)
+        from agent.agent_runtime_helpers import sync_credential_pool_entry_id
+        sync_credential_pool_entry_id(agent)
 
-    agent._use_prompt_caching, agent._use_native_cache_layout = agent._anthropic_prompt_cache_policy(
-        provider=provider, base_url=base_url, api_mode=api_mode, model=model)
-    agent._ensure_lmstudio_runtime_loaded()  # LM Studio: preload before probing context length
-    _update_fallback_context_compressor(agent)
-    _reresolve_fallback_reasoning_config(agent)
-    _rescope_fallback_extra_body(agent, old_model, old_provider, old_base_url)
-    if commit_pool_choice and choice is not None:
-        choice.commit()
-    return old_model, old_provider
+        agent._use_prompt_caching, agent._use_native_cache_layout = agent._anthropic_prompt_cache_policy(
+            provider=provider, base_url=base_url, api_mode=api_mode, model=model)
+        agent._ensure_lmstudio_runtime_loaded()  # LM Studio: preload before probing context length
+        _update_fallback_context_compressor(agent)
+        _reresolve_fallback_reasoning_config(agent)
+        _rescope_fallback_extra_body(agent, old_model, old_provider, old_base_url)
+        if commit_pool_choice and choice is not None:
+            choice.commit()
+        return old_model, old_provider
+    except Exception:
+        _restore_route_runtime(agent, _pre_swap_snapshot)
+        raise
 
 
 def reinstall_runtime_snapshot(agent: Any, rt: dict[str, Any]) -> None:
