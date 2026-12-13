@@ -32,13 +32,24 @@ if __name__ == "__main__":
 from hermes_cli.steward import UPDATE_MECHANISMS
 
 
-#: Systemd service unit patterns restarted after a core update / venv resync.
-#: Downstream guards (e.g. a standalone kanban dispatcher unit) can extend this
-#: tuple or pass ``unit_patterns`` directly to ``restart_gateway_services()`` /
+#: Systemd service unit patterns for standalone kanban dispatcher daemons
+#: (e.g. ``plugins/kanban/systemd/hermes-kanban-dispatcher.service``).
+#: When dispatch runs embedded inside a gateway, that gateway unit is already
+#: covered by ``hermes-gateway*.service`` below.
+DISPATCHER_UNIT_PATTERNS: tuple[str, ...] = (
+    "hermes-kanban-dispatcher.service",
+    "hermes-kanban-dispatcher-*.service",
+)
+
+#: Systemd service unit patterns restarted after a core update / venv resync
+#: (all active profile gateways plus any standalone kanban dispatcher daemon).
+#: Callers can also pass ``unit_patterns`` directly to
+#: ``discover_gateway_units()`` / ``restart_gateway_services()`` /
 #: ``finish_update()``.
 GATEWAY_UNIT_PATTERNS: tuple[str, ...] = (
     "hermes-gateway.service",
     "hermes-gateway-*.service",
+    *DISPATCHER_UNIT_PATTERNS,
 )
 
 #: Truthy value forces receipt-only mode (emits ``gateways need restart: <list>``
@@ -853,8 +864,45 @@ def _parse_systemctl_show(stdout: str) -> dict[str, str]:
     return props
 
 
-def _unit_matches_project_root(props: dict[str, str], root: Path) -> bool:
-    """True when a systemd unit's ExecStart/WorkingDirectory runs from *root*."""
+def _wrapper_references_root(raw_path: str, root_str: str) -> bool:
+    """True when *raw_path* is a small shebang wrapper script pointing into *root_str*."""
+    try:
+        candidate = Path(raw_path)
+        st = candidate.stat()
+        if not candidate.is_file() or st.st_size <= 0 or st.st_size > 16384:
+            return False
+        head = candidate.read_bytes()
+    except OSError:
+        return False
+    if not head.startswith(b"#!"):
+        return False
+    return root_str in head.decode("utf-8", errors="replace")
+
+
+def _proc_cmdline_references_root(main_pid: int, root_str: str) -> bool:
+    """Linux read-only fallback: check ``/proc/<MainPID>/cmdline`` for *root_str*.
+
+    Covers units like ``plugins/kanban/systemd/hermes-kanban-dispatcher.service``
+    whose ``ExecStart`` uses ``/usr/bin/env hermes ...`` so the checkout path
+    appears in the running interpreter's cmdline rather than in ``ExecStart``.
+    """
+    if main_pid <= 0 or os.name != "posix" or not sys.platform.startswith("linux"):
+        return False
+    try:
+        raw = Path(f"/proc/{main_pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    text = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace")
+    return root_str in text
+
+
+def _unit_matches_project_root(
+    props: dict[str, str],
+    root: Path,
+    *,
+    allow_proc_fallback: bool = False,
+) -> bool:
+    """True when a systemd unit's ExecStart/WorkingDirectory/live cmdline runs from *root*."""
     root_resolved = Path(root).resolve()
     root_str = str(root_resolved)
     exec_start = props.get("ExecStart", "")
@@ -873,12 +921,111 @@ def _unit_matches_project_root(props: dict[str, str], root: Path) -> bool:
                 return True
         except (OSError, ValueError):
             continue
+        if _wrapper_references_root(raw_path, root_str):
+            return True
     workdir = props.get("WorkingDirectory", "")
     if workdir:
         norm_wd = os.path.normpath(workdir)
         if norm_wd == root_str or norm_wd.startswith(root_str + os.sep):
             return True
+    if allow_proc_fallback:
+        try:
+            main_pid = int(props.get("MainPID") or 0)
+        except ValueError:
+            main_pid = 0
+        if main_pid > 0 and _proc_cmdline_references_root(main_pid, root_str):
+            return True
     return False
+
+
+def _systemd_unit_from_cgroup_text(text: str) -> tuple[str, str] | None:
+    """Parse ``(scope, unit.service)`` from a Linux ``/proc/<pid>/cgroup`` body."""
+    for line in (text or "").splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        path = parts[2]
+        segments = [seg for seg in path.split("/") if seg]
+        scope = "user" if any(seg.startswith("user@") and seg.endswith(".service") for seg in segments) else "system"
+        services = [
+            seg
+            for seg in segments
+            if seg.endswith(".service") and not seg.startswith("user@")
+        ]
+        if services:
+            return scope, services[-1]
+    return None
+
+
+def _resolve_dispatcher_lock_path(hermes_home: Path | None = None) -> Path:
+    if hermes_home is not None:
+        base = Path(hermes_home)
+    else:
+        env_home = os.environ.get("HERMES_HOME", "").strip()
+        if env_home:
+            base = Path(env_home)
+        else:
+            try:
+                from hermes_constants import get_default_hermes_root
+
+                base = Path(get_default_hermes_root())
+            except Exception:
+                base = Path.home() / ".hermes"
+    # Match kanban_db.kanban_home(): when HERMES_HOME points at a profile
+    # subdirectory (<root>/profiles/<name>), the box-wide singleton lock lives
+    # at <root>/kanban/.dispatcher.lock.
+    if base.parent.name == "profiles" and not (base / "kanban" / ".dispatcher.lock").exists():
+        root_candidate = base.parent.parent / "kanban" / ".dispatcher.lock"
+        if root_candidate.exists():
+            return root_candidate
+    return base / "kanban" / ".dispatcher.lock"
+
+
+def discover_dispatcher_lock_owner(lock_path: Path | None = None) -> dict | None:
+    """Read-only probe of ``/proc/locks`` for the live kanban ``.dispatcher.lock`` holder.
+
+    Never acquires ``flock`` — taking the lock for even an instant could make a
+    booting gateway lose the singleton dispatcher race permanently.
+    """
+    if os.name != "posix" or not sys.platform.startswith("linux"):
+        return None
+    target = Path(lock_path) if lock_path is not None else _resolve_dispatcher_lock_path()
+    try:
+        st = target.stat()
+    except OSError:
+        return None
+    want_dev = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}"
+    want_ino = str(st.st_ino)
+    try:
+        locks_text = Path("/proc/locks").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in locks_text.splitlines():
+        fields = line.split()
+        if len(fields) < 6 or fields[1] != "FLOCK":
+            continue
+        devino = fields[5]
+        if devino.count(":") < 2:
+            continue
+        dev, _, ino = devino.rpartition(":")
+        if dev != want_dev or ino != want_ino:
+            continue
+        try:
+            pid = int(fields[4])
+        except ValueError:
+            continue
+        try:
+            cgroup = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            cgroup = ""
+        parsed = _systemd_unit_from_cgroup_text(cgroup)
+        return {
+            "lock_path": str(target),
+            "pid": pid,
+            "scope": parsed[0] if parsed else None,
+            "unit": parsed[1] if parsed else None,
+        }
+    return None
 
 
 def _run_systemd_cmd(run, argv: list[str], *, timeout: float = 15.0):
@@ -937,7 +1084,7 @@ def discover_gateway_units(
     run=None,
     systemctl: str | None = None,
 ) -> list[dict]:
-    """Enumerate active systemd gateway units matching *unit_patterns*."""
+    """Enumerate active systemd gateway & dispatcher units matching *unit_patterns*."""
     root = Path(project_root).resolve() if project_root is not None else _project_root()
     systemctl_bin = (
         systemctl
@@ -947,8 +1094,51 @@ def discover_gateway_units(
     if not systemctl_bin:
         return []
     tree_mtime = install_tree_mtime(root)
+    allow_proc = run is None
+    lock_owner = discover_dispatcher_lock_owner() if allow_proc else None
+    lock_key = (
+        (lock_owner["scope"], lock_owner["unit"])
+        if lock_owner and lock_owner.get("scope") and lock_owner.get("unit")
+        else None
+    )
     discovered: list[dict] = []
     seen: set[tuple[str, str]] = set()
+
+    def _append_unit(scope: str, unit: str, active: str, sub: str, props: dict[str, str]) -> None:
+        key = (scope, unit)
+        if key in seen:
+            return
+        if match_project_root and not _unit_matches_project_root(
+            props, root, allow_proc_fallback=allow_proc
+        ):
+            return
+        seen.add(key)
+        enter_raw = props.get("ActiveEnterTimestamp", "")
+        enter_epoch = _parse_active_enter_epoch(enter_raw)
+        try:
+            main_pid = int(props.get("MainPID") or 0)
+        except ValueError:
+            main_pid = 0
+        try:
+            enter_mono = int(props.get("ActiveEnterTimestampMonotonic") or 0)
+        except ValueError:
+            enter_mono = 0
+        stale = enter_epoch is None or (tree_mtime > 0 and enter_epoch < int(tree_mtime))
+        discovered.append(
+            {
+                "scope": scope,
+                "unit": unit,
+                "active_state": props.get("ActiveState", active),
+                "sub_state": props.get("SubState", sub),
+                "main_pid": main_pid,
+                "active_enter_timestamp": enter_raw,
+                "active_enter_epoch": enter_epoch,
+                "active_enter_monotonic": enter_mono,
+                "stale": stale,
+                "is_dispatcher_owner": (key == lock_key),
+            }
+        )
+
     for scope in scopes:
         cmd = _scope_systemctl_cmd(systemctl_bin, scope) + [
             "list-units",
@@ -975,37 +1165,25 @@ def discover_gateway_units(
                 continue
             if active not in _ACTIVE_UNIT_STATES:
                 continue
-            key = (scope, unit)
-            if key in seen:
+            if (scope, unit) in seen:
                 continue
             props = _query_unit_properties(systemctl_bin, scope, unit, run=run)
-            if match_project_root and not _unit_matches_project_root(props, root):
-                continue
-            seen.add(key)
-            enter_raw = props.get("ActiveEnterTimestamp", "")
-            enter_epoch = _parse_active_enter_epoch(enter_raw)
-            try:
-                main_pid = int(props.get("MainPID") or 0)
-            except ValueError:
-                main_pid = 0
-            try:
-                enter_mono = int(props.get("ActiveEnterTimestampMonotonic") or 0)
-            except ValueError:
-                enter_mono = 0
-            stale = enter_epoch is None or (tree_mtime > 0 and enter_epoch < int(tree_mtime))
-            discovered.append(
-                {
-                    "scope": scope,
-                    "unit": unit,
-                    "active_state": props.get("ActiveState", active),
-                    "sub_state": props.get("SubState", sub),
-                    "main_pid": main_pid,
-                    "active_enter_timestamp": enter_raw,
-                    "active_enter_epoch": enter_epoch,
-                    "active_enter_monotonic": enter_mono,
-                    "stale": stale,
-                }
-            )
+            _append_unit(scope, unit, active, sub, props)
+
+    # Also catch an active custom-named systemd unit holding .dispatcher.lock
+    # when running with the default unit pattern set (match_project_root still
+    # isolates unrelated checkouts).
+    if (
+        lock_key is not None
+        and lock_key not in seen
+        and lock_key[0] in scopes
+        and unit_patterns == GATEWAY_UNIT_PATTERNS
+    ):
+        props = _query_unit_properties(systemctl_bin, lock_key[0], lock_key[1], run=run)
+        active = props.get("ActiveState", "")
+        if active in _ACTIVE_UNIT_STATES:
+            _append_unit(lock_key[0], lock_key[1], active, props.get("SubState", ""), props)
+
     discovered.sort(key=lambda item: (item["scope"], item["unit"]))
     return discovered
 
@@ -1574,15 +1752,23 @@ def main(argv: list | None = None) -> int:
             default="all",
             help="systemd scope(s) to scan (default: all)",
         )
+        parser.add_argument(
+            "--unit-pattern",
+            action="append",
+            default=[],
+            help="additional systemd unit glob/name to include in restart pass (repeatable)",
+        )
         parser.add_argument("--json", action="store_true")
         args = parser.parse_args(filtered)
 
+        effective_patterns = tuple(dict.fromkeys((*GATEWAY_UNIT_PATTERNS, *args.unit_pattern)))
         result = finish_update(
             Path(args.project_root) if args.project_root else None,
             dry_run=args.dry_run,
             restart=False if args.receipt_only else None,
             skip_sync=args.skip_sync,
             scopes=_scopes_from_arg(args.scope),
+            unit_patterns=effective_patterns,
             out_stream=False if args.json else sys.stdout,
         )
         if args.json:

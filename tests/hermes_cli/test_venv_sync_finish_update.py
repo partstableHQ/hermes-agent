@@ -578,8 +578,98 @@ def test_finish_source_update_invokes_gateway_restart_hook(tmp_path, monkeypatch
     assert hook_calls == [root]
 
 
+def test_default_patterns_include_standalone_kanban_dispatcher_units(tmp_path, monkeypatch):
+    """Default GATEWAY_UNIT_PATTERNS restarts standalone kanban dispatcher units automatically."""
+    root = _make_checkout(tmp_path)
+    tree_ts = 2_000_000_000
+    _set_tree_mtime(root, tree_ts)
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+
+    assert "hermes-kanban-dispatcher.service" in venv_sync.GATEWAY_UNIT_PATTERNS
+    assert "hermes-kanban-dispatcher-*.service" in venv_sync.GATEWAY_UNIT_PATTERNS
+
+    fake = FakeSystemd(
+        {
+            ("system", "hermes-gateway-devops.service"): {
+                "pid": 101,
+                "epoch": tree_ts - 100,
+                "mono": 10,
+                "exec_start": _exec_for(root),
+            },
+            ("system", "hermes-kanban-dispatcher.service"): {
+                "pid": 300,
+                "epoch": tree_ts - 100,
+                "mono": 40,
+                "exec_start": _exec_for(root),
+            },
+            ("user", "hermes-kanban-dispatcher-prod.service"): {
+                "pid": 301,
+                "epoch": tree_ts - 100,
+                "mono": 50,
+                "exec_start": _exec_for(root),
+            },
+        },
+        new_epoch=tree_ts + 25,
+    )
+
+    gw = venv_sync.restart_gateway_services(
+        root,
+        run=fake.run,
+        systemctl="/usr/bin/systemctl",
+        systemd_run="/usr/bin/systemd-run",
+        own_unit=None,
+        out_stream=False,
+        sleep=lambda _: None,
+    )
+
+    assert gw["ok"] is True
+    assert {u["unit"] for u in gw["restarted"]} == {
+        "hermes-gateway-devops.service",
+        "hermes-kanban-dispatcher.service",
+        "hermes-kanban-dispatcher-prod.service",
+    }
+    assert all(u["active_enter_epoch"] >= tree_ts for u in gw["restarted"])
+
+
+def test_wrapper_script_matches_project_root(tmp_path):
+    """Shebang wrappers like ~/.local/bin/hermes exec'ing the install launcher match."""
+    root = _make_checkout(tmp_path, "main-checkout")
+    other = _make_checkout(tmp_path, "other-checkout")
+    wrapper = tmp_path / "hermes-wrapper"
+    wrapper.write_text(f"#!/bin/sh\nexec {root / '.hermes' / 'bin' / 'hermes'} \"$@\"\n", encoding="utf-8")
+    wrapper.chmod(0o755)
+
+    props = {"ExecStart": f"{{ path={wrapper} ; argv[]={wrapper} kanban daemon --force ; }}"}
+    assert venv_sync._unit_matches_project_root(props, root) is True
+    assert venv_sync._unit_matches_project_root(props, other) is False
+
+
+def test_cgroup_parser_and_read_only_dispatcher_lock_probe(tmp_path):
+    import fcntl
+
+    assert venv_sync._systemd_unit_from_cgroup_text(
+        "0::/system.slice/hermes-gateway-devops.service\n"
+    ) == ("system", "hermes-gateway-devops.service")
+    assert venv_sync._systemd_unit_from_cgroup_text(
+        "0::/user.slice/user-0.slice/user@0.service/app.slice/hermes-kanban-dispatcher.service\n"
+    ) == ("user", "hermes-kanban-dispatcher.service")
+
+    lock_file = tmp_path / ".dispatcher.lock"
+    lock_file.write_text("", encoding="utf-8")
+    with open(lock_file, "r+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            owner = venv_sync.discover_dispatcher_lock_owner(lock_file)
+            assert owner is not None
+            assert owner["pid"] == os.getpid()
+            assert owner["lock_path"] == str(lock_file)
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    assert venv_sync.discover_dispatcher_lock_owner(lock_file) is None
+
+
 def test_custom_unit_patterns_extensibility(tmp_path, monkeypatch):
-    """Downstream guards (e.g. dispatcher unit) can extend unit_patterns seamlessly."""
+    """Downstream guards (e.g. custom daemon unit) can extend unit_patterns seamlessly."""
     root = _make_checkout(tmp_path)
     tree_ts = 2_000_000_000
     _set_tree_mtime(root, tree_ts)
@@ -593,7 +683,7 @@ def test_custom_unit_patterns_extensibility(tmp_path, monkeypatch):
                 "mono": 20,
                 "exec_start": _exec_for(root),
             },
-            ("system", "hermes-kanban-dispatcher.service"): {
+            ("system", "hermes-custom-dispatcher.service"): {
                 "pid": 300,
                 "epoch": tree_ts - 100,
                 "mono": 40,
@@ -605,7 +695,7 @@ def test_custom_unit_patterns_extensibility(tmp_path, monkeypatch):
 
     gw = venv_sync.restart_gateway_services(
         root,
-        unit_patterns=(*venv_sync.GATEWAY_UNIT_PATTERNS, "hermes-kanban-dispatcher.service"),
+        unit_patterns=(*venv_sync.GATEWAY_UNIT_PATTERNS, "hermes-custom-dispatcher.service"),
         run=fake.run,
         systemctl="/usr/bin/systemctl",
         systemd_run="/usr/bin/systemd-run",
@@ -617,7 +707,7 @@ def test_custom_unit_patterns_extensibility(tmp_path, monkeypatch):
     assert gw["ok"] is True
     assert {u["unit"] for u in gw["restarted"]} == {
         "hermes-gateway-ripley.service",
-        "hermes-kanban-dispatcher.service",
+        "hermes-custom-dispatcher.service",
     }
 
 
