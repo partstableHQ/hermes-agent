@@ -7,17 +7,48 @@ remain build-owned. ``--check`` is passive and never provisions tools.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
+import re
+import shutil
 import subprocess
+import sys
+import time
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
-
-from hermes_cli.steward import UPDATE_MECHANISMS
 
 
 def _project_root() -> Path:
     return Path(__file__).resolve().parents[1]
+
+
+if __name__ == "__main__":
+    _root_str = str(_project_root())
+    if _root_str not in sys.path:
+        sys.path.insert(0, _root_str)
+
+from hermes_cli.steward import UPDATE_MECHANISMS
+
+
+#: Systemd service unit patterns restarted after a core update / venv resync.
+#: Downstream guards (e.g. a standalone kanban dispatcher unit) can extend this
+#: tuple or pass ``unit_patterns`` directly to ``restart_gateway_services()`` /
+#: ``finish_update()``.
+GATEWAY_UNIT_PATTERNS: tuple[str, ...] = (
+    "hermes-gateway.service",
+    "hermes-gateway-*.service",
+)
+
+#: Truthy value forces receipt-only mode (emits ``gateways need restart: <list>``
+#: instead of restarting systemd units automatically).
+NO_RESTART_ENV = "HERMES_VENV_SYNC_NO_RESTART"
+
+_UNSET = object()
+_ACTIVE_UNIT_STATES = frozenset({"active", "activating", "reloading"})
+_EXEC_PATH_RE = re.compile(r"\bpath=([^;\s}]+)")
+_SAFE_UNIT_CHARS_RE = re.compile(r"[^A-Za-z0-9_.@-]+")
 
 
 def _is_sealed(project_root: Path) -> bool:
@@ -663,6 +694,7 @@ def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
             raise
         if completed:
             clear_completion(root)
+            _post_finish_gateway_restart(root)
             return
     elif _tree_matches_completed_stamp(root):
         # The stamp names HEAD, so the last install/update already built this tree:
@@ -717,6 +749,712 @@ def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
             "source update completion failed; run `hermes update` to finish it"
         )
     clear_completion(root)
+    _post_finish_gateway_restart(root)
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _emit(message: str, stream=None) -> None:
+    target = sys.stdout if stream is None else stream
+    print(message, file=target, flush=True)
+
+
+def install_tree_mtime(project_root: Path) -> float:
+    """Latest mtime (UTC epoch seconds) across core code/update markers and selected PM venv."""
+    root = Path(project_root).resolve()
+    candidates: list[Path] = [
+        root / ".git" / "HEAD",
+        root / ".git" / "logs" / "HEAD",
+        root / "pyproject.toml",
+        root / "uv.lock",
+        root / "install-stamp.json",
+        root / ".hermes" / "bin" / "hermes",
+    ]
+    with suppress(Exception):
+        from pm.environments import install_state_dir, selected_venv
+
+        state_dir = install_state_dir(root)
+        venv_dir = selected_venv(root)
+        candidates.extend([state_dir / "facts.json", venv_dir, venv_dir / "pyvenv.cfg"])
+    latest = 0.0
+    for candidate in candidates:
+        try:
+            mtime = candidate.stat().st_mtime
+        except OSError:
+            continue
+        latest = max(latest, mtime)
+    if latest == 0.0:
+        with suppress(OSError):
+            latest = root.stat().st_mtime
+    return latest
+
+
+def _own_systemd_unit() -> str | None:
+    """Service unit whose cgroup contains this process (Linux only), else None."""
+    if os.name != "posix" or not sys.platform.startswith("linux"):
+        return None
+    try:
+        text = Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        units = [
+            seg
+            for seg in parts[2].split("/")
+            if seg.endswith(".service") and not seg.startswith("user@")
+        ]
+        if units:
+            return units[-1]
+    return None
+
+
+def _parse_active_enter_epoch(value: str) -> float | None:
+    """Parse systemd's ActiveEnterTimestamp into UTC epoch seconds."""
+    text = (value or "").strip()
+    if not text or text.lower() in ("n/a", "0"):
+        return None
+    if text.startswith("@"):
+        try:
+            epoch = float(text[1:])
+            return epoch if epoch > 0 else None
+        except ValueError:
+            return None
+    for candidate in (text, text.replace(" UTC", "+00:00")):
+        with suppress(ValueError):
+            dt = datetime.fromisoformat(candidate)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return dt.timestamp()
+    for fmt in (
+        "%a %Y-%m-%d %H:%M:%S UTC",
+        "%Y-%m-%d %H:%M:%S UTC",
+        "%a %Y-%m-%d %H:%M:%S %Z",
+        "%Y-%m-%d %H:%M:%S %Z",
+    ):
+        with suppress(ValueError):
+            dt = datetime.strptime(text, fmt)
+            if text.endswith(" UTC"):
+                dt = dt.replace(tzinfo=UTC)
+            return dt.timestamp()
+    return None
+
+
+def _parse_systemctl_show(stdout: str) -> dict[str, str]:
+    props: dict[str, str] = {}
+    for line in (stdout or "").splitlines():
+        key, sep, val = line.partition("=")
+        if sep:
+            props[key.strip()] = val.strip()
+    return props
+
+
+def _unit_matches_project_root(props: dict[str, str], root: Path) -> bool:
+    """True when a systemd unit's ExecStart/WorkingDirectory runs from *root*."""
+    root_resolved = Path(root).resolve()
+    root_str = str(root_resolved)
+    exec_start = props.get("ExecStart", "")
+    if root_str in exec_start:
+        return True
+    for match in _EXEC_PATH_RE.finditer(exec_start):
+        raw_path = match.group(1).strip().strip('"').strip("'")
+        if not raw_path:
+            continue
+        norm = os.path.normpath(raw_path)
+        if norm == root_str or norm.startswith(root_str + os.sep):
+            return True
+        try:
+            resolved = Path(raw_path).resolve()
+            if resolved == root_resolved or resolved.is_relative_to(root_resolved):
+                return True
+        except (OSError, ValueError):
+            continue
+    workdir = props.get("WorkingDirectory", "")
+    if workdir:
+        norm_wd = os.path.normpath(workdir)
+        if norm_wd == root_str or norm_wd.startswith(root_str + os.sep):
+            return True
+    return False
+
+
+def _run_systemd_cmd(run, argv: list[str], *, timeout: float = 15.0):
+    runner = subprocess.run if run is None else run
+    try:
+        return runner(
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _scope_systemctl_cmd(systemctl: str, scope: str) -> list[str]:
+    return [systemctl, "--user"] if scope == "user" else [systemctl]
+
+
+def _query_unit_properties(
+    systemctl: str,
+    scope: str,
+    unit: str,
+    *,
+    run=None,
+) -> dict[str, str]:
+    cmd = _scope_systemctl_cmd(systemctl, scope) + [
+        "show",
+        unit,
+        "--property=Id",
+        "--property=ActiveState",
+        "--property=SubState",
+        "--property=MainPID",
+        "--property=ActiveEnterTimestamp",
+        "--property=ActiveEnterTimestampMonotonic",
+        "--property=ExecStart",
+        "--property=WorkingDirectory",
+        "--timestamp=unix",
+        "--no-pager",
+    ]
+    res = _run_systemd_cmd(run, cmd, timeout=10.0)
+    if res is None or getattr(res, "returncode", 1) != 0:
+        return {}
+    return _parse_systemctl_show(getattr(res, "stdout", ""))
+
+
+def discover_gateway_units(
+    project_root: Path | None = None,
+    *,
+    scopes: tuple[str, ...] = ("system", "user"),
+    unit_patterns: tuple[str, ...] = GATEWAY_UNIT_PATTERNS,
+    match_project_root: bool = True,
+    run=None,
+    systemctl: str | None = None,
+) -> list[dict]:
+    """Enumerate active systemd gateway units matching *unit_patterns*."""
+    root = Path(project_root).resolve() if project_root is not None else _project_root()
+    systemctl_bin = (
+        systemctl
+        if systemctl is not None
+        else (shutil.which("systemctl") if os.name == "posix" else None)
+    )
+    if not systemctl_bin:
+        return []
+    tree_mtime = install_tree_mtime(root)
+    discovered: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for scope in scopes:
+        cmd = _scope_systemctl_cmd(systemctl_bin, scope) + [
+            "list-units",
+            "--type=service",
+            "--all",
+            "--no-legend",
+            "--no-pager",
+            *unit_patterns,
+        ]
+        res = _run_systemd_cmd(run, cmd, timeout=10.0)
+        if res is None or getattr(res, "returncode", 1) != 0:
+            continue
+        for line in (getattr(res, "stdout", "") or "").splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            idx = 1 if parts[0] in ("*", "●", "×") else 0
+            if len(parts) < idx + 4:
+                continue
+            unit, _load, active, sub = parts[idx : idx + 4]
+            if not unit.endswith(".service"):
+                continue
+            if not any(fnmatch.fnmatchcase(unit, pat) for pat in unit_patterns):
+                continue
+            if active not in _ACTIVE_UNIT_STATES:
+                continue
+            key = (scope, unit)
+            if key in seen:
+                continue
+            props = _query_unit_properties(systemctl_bin, scope, unit, run=run)
+            if match_project_root and not _unit_matches_project_root(props, root):
+                continue
+            seen.add(key)
+            enter_raw = props.get("ActiveEnterTimestamp", "")
+            enter_epoch = _parse_active_enter_epoch(enter_raw)
+            try:
+                main_pid = int(props.get("MainPID") or 0)
+            except ValueError:
+                main_pid = 0
+            try:
+                enter_mono = int(props.get("ActiveEnterTimestampMonotonic") or 0)
+            except ValueError:
+                enter_mono = 0
+            stale = enter_epoch is None or (tree_mtime > 0 and enter_epoch < int(tree_mtime))
+            discovered.append(
+                {
+                    "scope": scope,
+                    "unit": unit,
+                    "active_state": props.get("ActiveState", active),
+                    "sub_state": props.get("SubState", sub),
+                    "main_pid": main_pid,
+                    "active_enter_timestamp": enter_raw,
+                    "active_enter_epoch": enter_epoch,
+                    "active_enter_monotonic": enter_mono,
+                    "stale": stale,
+                }
+            )
+    discovered.sort(key=lambda item: (item["scope"], item["unit"]))
+    return discovered
+
+
+def _can_manage_system_units(run=None) -> tuple[bool, bool]:
+    """Return ``(allowed, needs_sudo)`` for system-scope systemd units."""
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is not None and geteuid() == 0:
+        return True, False
+    res = _run_systemd_cmd(run, ["sudo", "-n", "true"], timeout=5.0)
+    if res is not None and getattr(res, "returncode", 1) == 0:
+        return True, True
+    return False, True
+
+
+def _transient_restart_unit_name(unit: str, index: int) -> str:
+    stem = _SAFE_UNIT_CHARS_RE.sub("-", unit.removesuffix(".service")).strip("-") or "unit"
+    return f"hermes-venv-sync-restart-{stem[:40]}-{int(time.time())}-{os.getpid()}-{index}"
+
+
+def _systemd_run_restart_argv(
+    *,
+    scope: str,
+    unit: str,
+    systemctl: str,
+    systemd_run: str | None,
+    needs_sudo: bool,
+    detached: bool,
+    transient_unit: str,
+) -> list[str] | None:
+    """Build the systemd-run (or direct systemctl fallback) argv to restart *unit*.
+
+    Returns None when a detached restart is required (caller is inside *unit*'s
+    own cgroup) and ``systemd-run`` is unavailable, so the caller can emit a
+    manual receipt instead of killing itself mid-command.
+    """
+    prefix = ["sudo", "-n"] if (scope == "system" and needs_sudo) else []
+    systemctl_restart = _scope_systemctl_cmd(systemctl, scope) + [
+        "--no-ask-password",
+        "restart",
+        unit,
+    ]
+    if systemd_run:
+        run_cmd = [systemd_run]
+        if scope == "user":
+            run_cmd.append("--user")
+        run_cmd.extend(
+            [
+                "--collect",
+                "--quiet",
+                f"--unit={transient_unit}",
+                f"--description=Hermes venv_sync post-update restart ({unit})",
+                "--no-block" if detached else "--wait",
+                "--",
+                *systemctl_restart,
+            ]
+        )
+        return prefix + run_cmd
+    if detached:
+        return None
+    return prefix + systemctl_restart
+
+
+def _verify_unit_fresh(
+    systemctl: str,
+    scope: str,
+    unit: str,
+    *,
+    min_epoch: int,
+    pre_monotonic: int,
+    pre_pid: int,
+    timeout: float,
+    run=None,
+    sleep=time.sleep,
+) -> dict:
+    """Poll systemd until *unit* is active with a fresh ActiveEnterTimestamp."""
+    deadline = time.monotonic() + max(timeout, 0.5)
+    last_props: dict[str, str] = {}
+    while True:
+        props = _query_unit_properties(systemctl, scope, unit, run=run)
+        if props:
+            last_props = props
+            active = props.get("ActiveState", "")
+            enter_raw = props.get("ActiveEnterTimestamp", "")
+            enter_epoch = _parse_active_enter_epoch(enter_raw)
+            try:
+                post_pid = int(props.get("MainPID") or 0)
+            except ValueError:
+                post_pid = 0
+            try:
+                post_mono = int(props.get("ActiveEnterTimestampMonotonic") or 0)
+            except ValueError:
+                post_mono = 0
+            epoch_ok = enter_epoch is not None and enter_epoch >= min_epoch
+            advanced = (
+                (pre_monotonic > 0 and post_mono > pre_monotonic)
+                or (pre_pid > 0 and post_pid > 0 and post_pid != pre_pid)
+                or (pre_monotonic == 0 and pre_pid == 0 and epoch_ok)
+            )
+            if active == "active" and epoch_ok and advanced:
+                return {
+                    "ok": True,
+                    "active_state": active,
+                    "main_pid": post_pid,
+                    "active_enter_timestamp": enter_raw,
+                    "active_enter_epoch": enter_epoch,
+                    "active_enter_monotonic": post_mono,
+                }
+        if time.monotonic() >= deadline:
+            break
+        sleep(0.5)
+    return {
+        "ok": False,
+        "active_state": last_props.get("ActiveState", "unknown"),
+        "main_pid": int(last_props.get("MainPID") or 0)
+        if (last_props.get("MainPID") or "").isdigit()
+        else 0,
+        "active_enter_timestamp": last_props.get("ActiveEnterTimestamp", ""),
+        "active_enter_epoch": _parse_active_enter_epoch(
+            last_props.get("ActiveEnterTimestamp", "")
+        ),
+    }
+
+
+def restart_gateway_services(
+    project_root: Path | None = None,
+    *,
+    dry_run: bool = False,
+    restart: bool | None = None,
+    scopes: tuple[str, ...] = ("system", "user"),
+    unit_patterns: tuple[str, ...] = GATEWAY_UNIT_PATTERNS,
+    match_project_root: bool = True,
+    verify_timeout: float = 15.0,
+    run=None,
+    systemctl: str | None = None,
+    systemd_run: str | None = None,
+    own_unit: object = _UNSET,
+    out_stream=None,
+    sleep=time.sleep,
+) -> dict:
+    """Restart all active systemd hermes-gateway units belonging to *project_root*.
+
+    Uses ``systemd-run`` transient units (``--wait`` for peer units, ``--no-block``
+    ordered last for the caller's own unit) so restarting a gateway cannot kill
+    the updater mid-loop. When ``dry_run=True`` or restart is disabled via
+    ``restart=False`` / ``HERMES_VENV_SYNC_NO_RESTART=1``, emits a parseable
+    ``gateways need restart: <list>`` receipt without touching any service.
+    """
+    root = Path(project_root).resolve() if project_root is not None else _project_root()
+    tree_mtime = install_tree_mtime(root)
+    do_restart = (not _env_flag(NO_RESTART_ENV)) if restart is None else bool(restart)
+    systemctl_bin = (
+        systemctl
+        if systemctl is not None
+        else (shutil.which("systemctl") if os.name == "posix" else None)
+    )
+    base_result = {
+        "ok": True,
+        "dry_run": dry_run,
+        "mode": "dry-run" if dry_run else ("auto-restart" if do_restart else "receipt-only"),
+        "project_root": str(root),
+        "install_tree_mtime": tree_mtime,
+        "discovered_units": [],
+        "restarted": [],
+        "scheduled_self_restart": [],
+        "needs_restart": [],
+        "failed": [],
+        "receipt": None,
+        "planned_commands": [],
+    }
+    if not systemctl_bin:
+        base_result["skipped"] = "no-systemd"
+        return base_result
+
+    units = discover_gateway_units(
+        root,
+        scopes=scopes,
+        unit_patterns=unit_patterns,
+        match_project_root=match_project_root,
+        run=run,
+        systemctl=systemctl_bin,
+    )
+    base_result["discovered_units"] = units
+    if not units:
+        base_result["skipped"] = "no-active-gateways"
+        return base_result
+
+    self_unit = _own_systemd_unit() if own_unit is _UNSET else own_unit
+    ordered = sorted(
+        units,
+        key=lambda item: (
+            1 if (self_unit and item["unit"] == self_unit) else 0,
+            item["scope"],
+            item["unit"],
+        ),
+    )
+    systemd_run_bin = (
+        systemd_run if systemd_run is not None else shutil.which("systemd-run")
+    )
+
+    if dry_run or not do_restart:
+        needs = [u["unit"] for u in ordered]
+        receipt = f"gateways need restart: {', '.join(needs)}"
+        planned: list[dict] = []
+        if dry_run:
+            can_sys, sys_needs_sudo = _can_manage_system_units(run=run)
+            for idx, item in enumerate(ordered):
+                is_self = bool(self_unit and item["unit"] == self_unit)
+                transient = _transient_restart_unit_name(item["unit"], idx)
+                argv = _systemd_run_restart_argv(
+                    scope=item["scope"],
+                    unit=item["unit"],
+                    systemctl=systemctl_bin,
+                    systemd_run=systemd_run_bin,
+                    needs_sudo=(item["scope"] == "system" and sys_needs_sudo),
+                    detached=is_self,
+                    transient_unit=transient,
+                )
+                planned.append(
+                    {
+                        "scope": item["scope"],
+                        "unit": item["unit"],
+                        "detached": is_self,
+                        "stale": item["stale"],
+                        "privileged": True if item["scope"] == "user" else can_sys,
+                        "argv": argv,
+                    }
+                )
+                if out_stream is not False:
+                    cmd_str = " ".join(argv) if argv else "(receipt-only: no systemd-run for self-unit)"
+                    tag = "stale" if item["stale"] else "fresh"
+                    _emit(
+                        f"  [dry-run] {item['scope']}/{item['unit']} "
+                        f"({tag}, ActiveEnterTimestamp={item['active_enter_timestamp'] or 'n/a'}): {cmd_str}",
+                        out_stream,
+                    )
+        if out_stream is not False:
+            _emit(receipt, out_stream)
+        base_result["needs_restart"] = needs
+        base_result["receipt"] = receipt
+        base_result["planned_commands"] = planned
+        return base_result
+
+    sys_priv_cache: tuple[bool, bool] | None = None
+    min_epoch = int(tree_mtime)
+    for idx, item in enumerate(ordered):
+        scope = item["scope"]
+        unit = item["unit"]
+        is_self = bool(self_unit and unit == self_unit)
+        needs_sudo = False
+        if scope == "system":
+            if sys_priv_cache is None:
+                sys_priv_cache = _can_manage_system_units(run=run)
+            allowed, needs_sudo = sys_priv_cache
+            if not allowed:
+                base_result["needs_restart"].append(unit)
+                base_result["failed"].append(
+                    {"scope": scope, "unit": unit, "reason": "no non-interactive root/sudo privileges"}
+                )
+                if out_stream is not False:
+                    _emit(
+                        f"  ⚠ {unit}: skipped automatic restart (no root/passwordless sudo)",
+                        out_stream,
+                    )
+                continue
+
+        transient = _transient_restart_unit_name(unit, idx)
+        argv = _systemd_run_restart_argv(
+            scope=scope,
+            unit=unit,
+            systemctl=systemctl_bin,
+            systemd_run=systemd_run_bin,
+            needs_sudo=needs_sudo,
+            detached=is_self,
+            transient_unit=transient,
+        )
+        if argv is None:
+            base_result["needs_restart"].append(unit)
+            base_result["failed"].append(
+                {"scope": scope, "unit": unit, "reason": "systemd-run unavailable for self-unit detached restart"}
+            )
+            if out_stream is not False:
+                _emit(
+                    f"  ⚠ {unit}: inside own cgroup and systemd-run unavailable; restart manually",
+                    out_stream,
+                )
+            continue
+
+        # Clear any prior start-limit-hit / failed state before restarting.
+        reset_prefix = ["sudo", "-n"] if (scope == "system" and needs_sudo) else []
+        reset_cmd = reset_prefix + _scope_systemctl_cmd(systemctl_bin, scope) + [
+            "--no-ask-password",
+            "reset-failed",
+            unit,
+        ]
+        _run_systemd_cmd(run, reset_cmd, timeout=10.0)
+
+        res = _run_systemd_cmd(run, argv, timeout=15.0 if is_self else 90.0)
+        if res is None or getattr(res, "returncode", 1) != 0:
+            err = (
+                (getattr(res, "stderr", "") or "").strip()
+                if res is not None
+                else "command timed out or failed to launch"
+            )
+            base_result["needs_restart"].append(unit)
+            base_result["failed"].append({"scope": scope, "unit": unit, "reason": err or "restart failed"})
+            if out_stream is not False:
+                _emit(f"  ✗ {unit}: restart failed ({err or 'non-zero exit'})", out_stream)
+            continue
+
+        if is_self:
+            base_result["scheduled_self_restart"].append(
+                {"scope": scope, "unit": unit, "transient_unit": f"{transient}.service"}
+            )
+            if out_stream is not False:
+                _emit(
+                    f"  ✓ {unit}: scheduled detached restart via {transient}.service",
+                    out_stream,
+                )
+            continue
+
+        verified = _verify_unit_fresh(
+            systemctl_bin,
+            scope,
+            unit,
+            min_epoch=min_epoch,
+            pre_monotonic=item["active_enter_monotonic"],
+            pre_pid=item["main_pid"],
+            timeout=verify_timeout,
+            run=run,
+            sleep=sleep,
+        )
+        if verified["ok"]:
+            base_result["restarted"].append(
+                {
+                    "scope": scope,
+                    "unit": unit,
+                    "transient_unit": f"{transient}.service" if systemd_run_bin else None,
+                    "main_pid": verified["main_pid"],
+                    "active_enter_timestamp": verified["active_enter_timestamp"],
+                    "active_enter_epoch": verified["active_enter_epoch"],
+                }
+            )
+            if out_stream is not False:
+                _emit(
+                    f"  ✓ Restarted {unit} (pid={verified['main_pid']}, "
+                    f"ActiveEnterTimestamp={verified['active_enter_timestamp']})",
+                    out_stream,
+                )
+        else:
+            base_result["needs_restart"].append(unit)
+            base_result["failed"].append(
+                {
+                    "scope": scope,
+                    "unit": unit,
+                    "reason": (
+                        f"unit did not verify fresh active after restart "
+                        f"(ActiveState={verified['active_state']}, "
+                        f"ActiveEnterTimestamp={verified['active_enter_timestamp'] or 'n/a'})"
+                    ),
+                }
+            )
+            if out_stream is not False:
+                _emit(
+                    f"  ✗ {unit}: did not reach fresh active state "
+                    f"(ActiveState={verified['active_state']})",
+                    out_stream,
+                )
+
+    if base_result["needs_restart"]:
+        receipt = f"gateways need restart: {', '.join(base_result['needs_restart'])}"
+        base_result["receipt"] = receipt
+        if out_stream is not False:
+            _emit(receipt, out_stream)
+    base_result["ok"] = not base_result["failed"] and not base_result["needs_restart"]
+    return base_result
+
+
+def _post_finish_gateway_restart(root: Path) -> None:
+    """Best-effort gateway restart hook at the end of ``_finish_source_update``."""
+    try:
+        restart_gateway_services(root, out_stream=sys.stderr)
+    except Exception as exc:
+        print(
+            f"hermes: post-update gateway restart check failed ({exc}); "
+            "run `python -m hermes_cli.venv_sync finish-update` to restart gateways",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def finish_update(
+    project_root: Path | None = None,
+    *,
+    dry_run: bool = False,
+    restart: bool | None = None,
+    skip_sync: bool = False,
+    scopes: tuple[str, ...] = ("system", "user"),
+    unit_patterns: tuple[str, ...] = GATEWAY_UNIT_PATTERNS,
+    match_project_root: bool = True,
+    verify_timeout: float = 15.0,
+    run=None,
+    systemctl: str | None = None,
+    systemd_run: str | None = None,
+    own_unit: object = _UNSET,
+    out_stream=None,
+    sleep=time.sleep,
+) -> dict:
+    """Finish a core update / venv resync and restart all systemd gateway units."""
+    root = Path(project_root).resolve() if project_root is not None else _project_root()
+    sync_result: dict | None = None
+    if not skip_sync:
+        sync_result = sync(root, check=dry_run)
+        if not sync_result.get("ok"):
+            return {
+                "ok": False,
+                "state": "sync-failed",
+                "dry_run": dry_run,
+                "sync": sync_result,
+                "gateways": None,
+            }
+    gw_result = restart_gateway_services(
+        root,
+        dry_run=dry_run,
+        restart=restart,
+        scopes=scopes,
+        unit_patterns=unit_patterns,
+        match_project_root=match_project_root,
+        verify_timeout=verify_timeout,
+        run=run,
+        systemctl=systemctl,
+        systemd_run=systemd_run,
+        own_unit=own_unit,
+        out_stream=out_stream,
+        sleep=sleep,
+    )
+    if dry_run:
+        state = "dry-run"
+    elif gw_result["ok"]:
+        state = "receipt-only" if gw_result.get("mode") == "receipt-only" else "finished"
+    else:
+        state = "needs-restart"
+    return {
+        "ok": bool(gw_result["ok"]),
+        "state": state,
+        "dry_run": dry_run,
+        "sync": sync_result,
+        "gateways": gw_result,
+    }
 
 
 def _sync_source_dependencies(root: Path, *, arm: bool, borrowed_from: Path | None = None) -> None:
@@ -795,14 +1533,80 @@ def relaunch_command(
     return [str(python), *options, "-I", "-c", prefix + body]
 
 
+def _scopes_from_arg(value: str) -> tuple[str, ...]:
+    if value == "system":
+        return ("system",)
+    if value == "user":
+        return ("user",)
+    return ("system", "user")
+
+
 def main(argv: list | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="hermes_cli.venv_sync")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    is_finish = "finish-update" in raw_argv or "--finish-update" in raw_argv
+    if is_finish:
+        filtered = [tok for tok in raw_argv if tok not in ("finish-update", "--finish-update")]
+        parser = argparse.ArgumentParser(
+            prog="hermes_cli.venv_sync finish-update",
+            description="Finish a core update/venv resync and restart all hermes-gateway-*.service units.",
+        )
+        parser.add_argument("--project-root", default=None)
+        parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="discover units and print planned systemd-run commands + receipt without changing anything",
+        )
+        parser.add_argument(
+            "--no-restart",
+            "--receipt-only",
+            dest="receipt_only",
+            action="store_true",
+            help="do not restart gateways; emit 'gateways need restart: <list>' receipt instead",
+        )
+        parser.add_argument(
+            "--skip-sync",
+            action="store_true",
+            help="skip venv sync and run only the post-update gateway restart pass",
+        )
+        parser.add_argument(
+            "--scope",
+            choices=("all", "system", "user"),
+            default="all",
+            help="systemd scope(s) to scan (default: all)",
+        )
+        parser.add_argument("--json", action="store_true")
+        args = parser.parse_args(filtered)
+
+        result = finish_update(
+            Path(args.project_root) if args.project_root else None,
+            dry_run=args.dry_run,
+            restart=False if args.receipt_only else None,
+            skip_sync=args.skip_sync,
+            scopes=_scopes_from_arg(args.scope),
+            out_stream=False if args.json else sys.stdout,
+        )
+        if args.json:
+            print(json.dumps(result))
+        else:
+            sync_part = ""
+            if result.get("sync"):
+                sync_detail = f" ({result['sync']['detail']})" if result["sync"].get("detail") else ""
+                sync_part = f", venv={result['sync']['state']}{sync_detail}"
+            print(f"venv finish-update: {result['state']}{sync_part}")
+        return 0 if result["ok"] else 1
+
+    parser = argparse.ArgumentParser(
+        prog="hermes_cli.venv_sync",
+        epilog="Subcommands:\n  finish-update   Sync venv and restart all hermes-gateway-*.service units "
+        "(supports --dry-run, --receipt-only/--no-restart, --skip-sync, --scope, --json).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--project-root", default=None)
     parser.add_argument(
         "--check", action="store_true", help="report; change nothing"
     )
     parser.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     result = sync(
         Path(args.project_root) if args.project_root else None, check=args.check
