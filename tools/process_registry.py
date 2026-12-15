@@ -21,9 +21,8 @@ import uuid
 from pathlib import Path
 
 _IS_WINDOWS = platform.system() == "Windows"
-# systemd transient scopes exist only on Linux; gate every scope-path branch on this
-# (not merely "not Windows") so macOS and other POSIX platforms never touch systemd.
-# See #70716.
+# systemd transient scopes exist only on Linux; gate every scope-path branch on this (not merely
+# "not Windows") so macOS/other POSIX platforms never touch systemd. See #70716.
 _IS_LINUX = platform.system() == "Linux"
 from tools.environments.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env
 from hermes_cli._subprocess_compat import windows_hide_flags
@@ -38,6 +37,7 @@ from tools.process_registry_checkpoint import ProcessCheckpointMixin
 from tools.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
 from tools.process_registry_ownership import ProcessOwnershipMixin
 from tools.process_registry_termination import ProcessTerminationMixin
+from tools.process_registry_cpu_governance import worker_scope_cpu_quota_pct, worker_scope_cpu_weight
 from tools.process_registry_results import load_completed_results, save_completed_result
 from tools.process_registry_env_log import log_delta_command
 from tools.process_registry_wsl import _is_wsl_launcher_command
@@ -181,12 +181,12 @@ def _systemd_scope_argv(binary: str, unit_name: str, *argv: str) -> list[str]:
     """``systemd-run --user --scope`` argv shared by the probe and real spawns.
     ``--collect`` self-cleans the scope after exit; ``--unit`` names it for systemctl.
     No ``OOMPolicy=``: transient scopes reject it on systemd <253 (#102486).
-    ``--expand-environment=no`` keeps the command byte-identical (#132385)."""
+    ``--expand-environment=no`` keeps the command byte-identical (#132385). CPUQuota/CPUWeight live in process_registry_cpu_governance (t_b33114ed), supported on every systemd version this fleet runs."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
-        "--property", "MemoryAccounting=yes",
-        "--property", f"MemoryMax={_worker_memory_max_bytes()}",
+        "--property", "MemoryAccounting=yes", "--property", f"MemoryMax={_worker_memory_max_bytes()}",
+        "--property", f"CPUQuota={worker_scope_cpu_quota_pct()}%", "--property", f"CPUWeight={worker_scope_cpu_weight()}",
         "--", *argv,
     ]
 

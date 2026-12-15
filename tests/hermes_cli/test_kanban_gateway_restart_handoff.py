@@ -268,3 +268,172 @@ def test_real_user_systemd_scope_preserves_worker_context(
                                env=process_registry.systemd_user_bus_env(), check=False)
         assert state.stdout.strip() in ('inactive', 'failed'), state.stdout + state.stderr
     print(json.dumps({'worker': payload, 'scope_after_cleanup': state.stdout.strip()}))
+
+
+# --- t_2b819f9e: a lane gateway auto-started from a run scope gets its OWN scope -----------------
+
+def _cgroup_file(tmp_path: Path, leaf: str) -> Path:
+    path = tmp_path / "cgroup"
+    path.write_text(f"0::/user.slice/user-0.slice/user@0.service/app.slice/{leaf}\n", encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("leaf, disposable", [
+    ("hermes-worker-kanban-t_e833e750-run-21282.scope", True),
+    ("hermes-worker-bg-abc.scope", True),
+    ("hermes-gateway-susy.service", False),
+    ("hermes-lane-gateway-ts-dev-1-2.scope", False),
+    ("session-4.scope", False),
+])
+def test_disposable_scope_detection(tmp_path: Path, leaf: str, disposable: bool) -> None:
+    from hermes_cli import gateway_runtime_start as start
+    assert start.in_disposable_scope(_cgroup_file(tmp_path, leaf)) is disposable
+
+
+def test_lane_gateway_from_run_scope_is_rehomed_to_own_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hermes_cli import gateway_runtime_start as start
+    from tools import process_registry
+    monkeypatch.setattr(start.sys, "platform", "linux")
+    monkeypatch.setattr(start, "in_disposable_scope", lambda *a: True)
+    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
+    monkeypatch.setenv("HERMES_LANE_GATEWAY_MEMORY_MAX_MB", "12288")
+    monkeypatch.delenv("HERMES_LANE_GATEWAY_CPU_QUOTA_PCT", raising=False)
+    monkeypatch.delenv("HERMES_LANE_GATEWAY_CPU_WEIGHT", raising=False)
+    cmd = [sys.executable, "-m", "hermes_cli.main", "gateway", "run", "--quiet", "--idle-exit"]
+    argv, _env = start.lane_gateway_scope_spawn(cmd, {}, Path("/root/.hermes/profiles/ts-dev"))
+    assert argv[:4] == ["/usr/bin/systemd-run", "--user", "--scope", "--quiet"]
+    unit = argv[argv.index("--unit") + 1]
+    # Pinned: never a member of a hermes-worker-kanban-* run scope.
+    assert unit.startswith("hermes-lane-gateway-ts-dev-") and not unit.startswith("hermes-worker-")
+    assert "OOMPolicy=continue" in argv
+    assert f"MemoryMax={12288 * 1024 * 1024}" in argv
+    # t_b33114ed: default CPU ceiling (below the host's full core count, never starves siblings)
+    # and a weight below the persistent owner gateways' CPUWeight=700 (t_51a8dfb3 drop-ins).
+    assert "CPUQuota=800%" in argv
+    assert "CPUWeight=300" in argv
+    assert argv[argv.index("--") + 1:] == cmd
+
+
+def test_lane_gateway_cpu_props_honor_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hermes_cli import gateway_runtime_start as start
+    from tools import process_registry
+    monkeypatch.setattr(start.sys, "platform", "linux")
+    monkeypatch.setattr(start, "in_disposable_scope", lambda *a: True)
+    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
+    monkeypatch.setenv("HERMES_LANE_GATEWAY_CPU_QUOTA_PCT", "600")
+    monkeypatch.setenv("HERMES_LANE_GATEWAY_CPU_WEIGHT", "250")
+    cmd = ["python", "-m", "hermes_cli.main", "gateway", "run"]
+    argv, _env = start.lane_gateway_scope_spawn(cmd, {}, Path("/root/.hermes/profiles/go-dev"))
+    assert "CPUQuota=600%" in argv
+    assert "CPUWeight=250" in argv
+
+    # Invalid/non-positive overrides fall back to the documented defaults rather than emitting
+    # garbage into a systemd-run --property (systemd itself refuses a zero/negative CPUQuota).
+    monkeypatch.setenv("HERMES_LANE_GATEWAY_CPU_QUOTA_PCT", "0")
+    monkeypatch.setenv("HERMES_LANE_GATEWAY_CPU_WEIGHT", "garbage")
+    argv, _env = start.lane_gateway_scope_spawn(cmd, {}, Path("/root/.hermes/profiles/go-dev"))
+    assert "CPUQuota=800%" in argv
+    assert "CPUWeight=300" in argv
+
+
+def test_lane_gateway_outside_run_scope_is_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hermes_cli import gateway_runtime_start as start
+    monkeypatch.setattr(start, "in_disposable_scope", lambda *a: False)
+    cmd = ["python", "-m", "hermes_cli.main", "gateway", "run"]
+    assert start.lane_gateway_scope_spawn(cmd, {"A": "1"}, Path("/x/profiles/p")) == (cmd, {"A": "1"})
+
+
+def test_lane_gateway_degrades_loudly_without_user_systemd(monkeypatch, caplog) -> None:
+    from hermes_cli import gateway_runtime_start as start
+    from tools import process_registry
+    monkeypatch.setattr(start.sys, "platform", "linux")
+    monkeypatch.setattr(start, "in_disposable_scope", lambda *a: True)
+    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: False)
+    cmd = ["python", "-m", "hermes_cli.main", "gateway", "run"]
+    with caplog.at_level("WARNING"):
+        assert start.lane_gateway_scope_spawn(cmd, {}, Path("/x/profiles/p"))[0] == cmd
+    assert "lane gateway scope unavailable" in caplog.text
+
+
+@pytest.mark.platforms("linux")
+def test_real_run_scope_stop_never_reaches_lane_gateway(request, tmp_path: Path) -> None:
+    """End to end on a real user manager: a 'worker' in a hermes-worker-kanban-* scope spawns the
+    gateway command through lane_gateway_scope_spawn; stopping the worker scope (what an OOM stop
+    does) must leave the gateway alive, in its own hermes-lane-gateway-* scope."""
+    from uuid import uuid4
+    from tools import process_registry
+    if not process_registry._systemd_run_user_scope_available():
+        pytest.skip("systemd-run --user --scope is unavailable on this host")
+    tag = uuid4().hex[:10]
+    worker_unit = f"hermes-worker-kanban-t_lanetest{tag}-run-1.scope"
+    receipt = tmp_path / "gw.json"
+    repo = Path(__file__).resolve().parents[2]
+    worker = (
+        "import json, os, pathlib, subprocess, sys; sys.path.insert(0, sys.argv[2]); "
+        "from hermes_cli import gateway_runtime_start as s; "
+        "gw = [sys.executable, '-c', \"import os, pathlib, time; "
+        "pathlib.Path(PIDFILE).write_text(str(os.getpid())); time.sleep(60)\"]; "
+        "argv, env = s.lane_gateway_scope_spawn(gw, dict(os.environ), pathlib.Path('/x/profiles/lanetest')); "
+        "p = subprocess.Popen(argv, env=env, start_new_session=True, stdin=subprocess.DEVNULL); "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps(argv)); "
+        "import time; time.sleep(60)"
+    ).replace("PIDFILE", repr(str(receipt) + ".pid"))
+    argv_receipt = tmp_path / "argv.json"
+    env = process_registry.systemd_user_bus_env()
+    proc = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--unit", worker_unit, "--collect",
+                             "--", sys.executable, "-c", worker, str(argv_receipt), str(repo)],
+                            env=env, stdin=subprocess.DEVNULL)
+    gw_pid = None
+    lane_unit = None
+    request.node.live_system_guard_owned_units = {worker_unit}
+    try:
+        pid_file = Path(str(receipt) + ".pid")
+        deadline = time.monotonic() + 20
+        while not (pid_file.exists() and pid_file.read_text() and argv_receipt.exists()) \
+                and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert pid_file.exists() and argv_receipt.exists()
+        argv = json.loads(argv_receipt.read_text())
+        lane_unit = argv[argv.index("--unit") + 1] + ".scope"
+        request.node.live_system_guard_owned_units = {worker_unit, lane_unit}
+        gw_pid = int(pid_file.read_text())
+        cgroup = Path(f"/proc/{gw_pid}/cgroup").read_text()
+        assert lane_unit in cgroup and "hermes-worker-" not in cgroup
+        # The run scope dies (as an OOMPolicy=stop would do it): the lane gateway must not.
+        subprocess.run(["systemctl", "--user", "stop", worker_unit], env=env, check=False,
+                       capture_output=True, timeout=15, stdin=subprocess.DEVNULL)
+        proc.wait(timeout=10)
+        time.sleep(0.5)  # health: allow HX013 -- grace window to observe survival, not readiness; no event to wait on
+        import psutil
+        assert psutil.pid_exists(gw_pid) and psutil.Process(gw_pid).status() != psutil.STATUS_ZOMBIE
+        policy = subprocess.run(["systemctl", "--user", "show", lane_unit, "-p", "OOMPolicy", "--value"],
+                                env=env, capture_output=True, text=True, timeout=10, check=False)
+        assert policy.stdout.strip() == "continue"
+    finally:
+        for unit in (worker_unit, lane_unit):
+            if unit:
+                subprocess.run(["systemctl", "--user", "stop", unit], env=env, check=False,
+                               capture_output=True, timeout=15, stdin=subprocess.DEVNULL)
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_spawn_unmanaged_gateway_routes_through_lane_scope(tmp_path: Path, monkeypatch) -> None:
+    """The real auto-start primitive is wired to the lane-scope re-homing (not just the helper)."""
+    from hermes_cli import gateway_runtime_start as start
+    home = tmp_path / "profiles" / "ts-dev"
+    home.mkdir(parents=True)
+    seen: dict = {}
+    monkeypatch.setattr(start.sys, "platform", "linux")
+    monkeypatch.setattr(start, "lane_gateway_scope_spawn",
+                        lambda cmd, env, h: (["systemd-run", "--unit", "hermes-lane-gateway-x", "--", *cmd], env))
+
+    class _Popen:
+        def __init__(self, argv, **kw):
+            seen["argv"] = argv
+    monkeypatch.setattr(start.subprocess, "Popen", _Popen)
+    start.spawn_unmanaged_gateway(home, deadline=time.monotonic() + 5, idle_exit=True)
+    assert seen["argv"][:3] == ["systemd-run", "--unit", "hermes-lane-gateway-x"]
+    assert seen["argv"][-3:] == ["run", "--quiet", "--idle-exit"]
