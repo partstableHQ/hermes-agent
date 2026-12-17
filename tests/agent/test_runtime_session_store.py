@@ -148,3 +148,87 @@ def test_worker_store_persists_and_restores_the_tools_prefix_pin(tmp_path):
             store._outbox_owner.close()
     finally:
         db.close()
+
+
+def test_owner_unavailable_discovery_failure_is_transient():
+    """The discovery-timeout shape (WorkerRPC._connection raising 'owner_unavailable') is
+    strictly SAFER to retry than a receipt timeout: NO bytes were ever sent to the owner on
+    that path, so a fresh dial cannot double-apply anything. It must classify transient like
+    the receipt-timeout and transport cases (t_aca86e24; field data: ts-dev run 21609 crashed
+    on this exact path one minute after a real 'loop stalled >10.0s' owner log line)."""
+    from agent.runtime_session_store import _transient_persist_failure
+    assert _transient_persist_failure(TimeoutError('receipt wait fired'))
+    assert _transient_persist_failure(OSError('socket dropped'))
+    assert _transient_persist_failure(WorkerPersistenceError('owner_unavailable'))
+    assert not _transient_persist_failure(WorkerPersistenceError('outbox_full'))
+    assert not _transient_persist_failure(WorkerPersistenceError('permission_denied'))
+    assert not _transient_persist_failure(ValueError('unrelated'))
+
+
+def test_owner_unavailable_redrives_with_the_same_bounded_backoff(tmp_path, monkeypatch):
+    """An owner_unavailable discovery failure must redrive the head entry with the receipt
+    budget (2/8/20s) instead of latching the store dead on the first stall; past the budget
+    it latches as before, and the frozen entry is kept for replay."""
+    from types import SimpleNamespace
+    import time as time_module
+    import agent.runtime_session_store as session_store
+    sleeps, calls = [], []
+
+    def rpc(method, **params):
+        calls.append(params['sequence'])
+        raise WorkerPersistenceError('owner_unavailable')
+
+    monkeypatch.setattr(session_store, 'time',
+                        SimpleNamespace(monotonic=time_module.monotonic, sleep=sleeps.append))
+    store = RuntimeSessionStore(rpc, {'session_id': 's'}, tmp_path / 'private')
+    try:
+        with pytest.raises(WorkerPersistenceError, match='owner_unavailable'):
+            store.append_messages_batch('s', [{'role': 'user', 'content': 'hi'}])
+        assert calls == [1, 1, 1, 1]  # one initial send plus the full retry budget
+        assert sleeps == [2.0, 8.0, 20.0]
+        assert len(store.journal['pending']) == 1  # kept for the next replay or adoption
+    finally:
+        store._outbox_owner.close()
+
+
+def test_reopened_store_redrives_a_frozen_owner_unavailable_entry(tmp_path, monkeypatch):
+    """Recovery path: the store reopens after an owner_unavailable crash, its first replay
+    redrive may hit the same stall once (retried, no bytes lost) and then commit -- and the
+    resent entry is byte-identical, so the owner's exact-retry receipt cannot double-apply."""
+    from types import SimpleNamespace
+    import time as time_module
+    import agent.runtime_session_store as session_store
+    rows = [{'role': 'user', 'content': 'frozen'}]
+    sleeps, seen = [], []
+
+    def unavailable(method, **params):
+        rows[0]['content'] = 'caller changed'
+        raise WorkerPersistenceError('owner_unavailable')
+
+    monkeypatch.setattr(session_store, 'time',
+                        SimpleNamespace(monotonic=time_module.monotonic, sleep=sleeps.append))
+    store = RuntimeSessionStore(unavailable, {'session_id': 's'}, tmp_path / 'private')
+    try:
+        with pytest.raises(WorkerPersistenceError, match='owner_unavailable'):
+            store.append_messages_batch('s', rows)
+    finally:
+        store._outbox_owner.close()
+    assert rows[0]['content'] == 'caller changed'
+    assert sleeps == [2.0, 8.0, 20.0]  # the enqueue itself redrives with the full budget
+
+    def flaky_commit(method, **params):
+        seen.append(params)
+        if len(seen) == 1:
+            raise WorkerPersistenceError('owner_unavailable')
+        return {'count': 1, 'annotations': [{'_row_id': 42}]}
+
+    restored = RuntimeSessionStore(flaky_commit, {'session_id': 's'}, tmp_path / 'private')
+    try:
+        assert restored.journal['pending'] == []
+        assert restored.failure is None
+        assert len(seen) == 2  # one stall, then the commit
+        assert sleeps == [2.0, 8.0, 20.0, 2.0]
+        assert seen[0]['payload'] == seen[1]['payload']  # exact-retry: same entry resent
+        assert seen[1]['payload']['messages'][0]['content'] == 'frozen'
+    finally:
+        restored.close()

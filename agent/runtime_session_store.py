@@ -16,6 +16,7 @@ from pathlib import Path
 import queue
 import sys
 import threading
+import time
 from hermes_dir_acl import make_user_dir
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,40 @@ def call_off_event_loop(fn, *args, **kwargs):
     context = contextvars.copy_context()
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix='worker-persist-off-loop') as pool:
         return pool.submit(context.run, fn, *args, **kwargs).result()
+
+
+# A lost persist receipt is not evidence the write failed: the owner settles receipts
+# idempotently by (execution_id, sequence, payload digest) — apply_worker_receipt returns
+# the stored receipt for an exact retry — so redriving the same pending entry on a fresh
+# connection cannot double-apply. Bounded: past this budget the failure latches as before,
+# so a genuinely dead owner still kills the worker instead of hanging it forever.
+PERSIST_RECEIPT_RETRY_DELAYS = (2.0, 8.0, 20.0)
+
+
+def _transient_persist_failure(exc: BaseException) -> bool:
+    """True when the request may have reached the owner but the reply did not reach us."""
+    if isinstance(exc, TimeoutError):
+        # The receipt wait bound (link.receive) fired: owner alive, its loop stalled.
+        return True
+    if isinstance(exc, OSError):
+        # Transport-level failure; WorkerRPC.rpc already dropped the link, so the
+        # retry dials a fresh connection.
+        return True
+    if isinstance(exc, WorkerPersistenceError) and exc.args and exc.args[0] == 'owner_unavailable':
+        # WorkerRPC._connection() couldn't confirm 'ready' within its 5s discovery probe —
+        # e.g. the owner's event loop is stalled under build load (t_0ee3abdd), same trigger
+        # as the receipt-timeout case above, just caught earlier in the call. Strictly SAFER
+        # to retry than a receipt timeout: no bytes were ever sent to the owner on this path,
+        # so a fresh dial on redrive cannot double-apply anything (t_aca86e24, 2026-12-07 —
+        # found via ts-dev run 21609/t_b6037585 crashing on this exact path 1h after the
+        # t_593d6b5a receipt-timeout fix, with a correlated 'loop stalled >10.0s' line in the
+        # owner's own gateway.log one minute before the crash).
+        return True
+    try:
+        from websockets.exceptions import ConnectionClosed
+    except ImportError:
+        return False
+    return isinstance(exc, ConnectionClosed)
 
 
 class _OwnerLink:
@@ -333,10 +368,23 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     def retry_pending(self):
         with self.lock:
             results = []
+            failures = 0
             try:
                 while self.journal['pending']:
                     entry = self.journal['pending'][0]
-                    result = self.rpc('worker.persist', **self.scope, **entry)
+                    try:
+                        result = self.rpc('worker.persist', **self.scope, **entry)
+                    except Exception as exc:
+                        # A timed-out or dropped receipt says nothing about whether the write
+                        # landed; the owner returns the stored receipt for an exact retry.
+                        # Redrive the head entry on a fresh connection instead of latching
+                        # the store dead — until the bounded budget is spent, then latch.
+                        if not _transient_persist_failure(exc) or failures >= len(PERSIST_RECEIPT_RETRY_DELAYS):
+                            raise
+                        time.sleep(PERSIST_RECEIPT_RETRY_DELAYS[failures])
+                        failures += 1
+                        continue
+                    failures = 0
                     candidate = dict(self.journal, pending=self.journal['pending'][1:])
                     candidate = self._compression_receipt_journal(candidate, result)
                     self._save(candidate)
