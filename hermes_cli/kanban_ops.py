@@ -146,6 +146,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
             f"{', '.join(res.skipped_nonspawnable)}"
         )
+    if res.skipped_skills_unavailable:
+        print(
+            f"Skipped (pinned skills unavailable on assignee profile): "
+            f"{', '.join(res.skipped_skills_unavailable)}"
+        )
     for tid, reason in res.respawn_guarded:
         print(f"Guarded ({reason}): {tid}")
     if res.rate_limited:

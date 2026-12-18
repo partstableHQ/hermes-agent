@@ -250,11 +250,15 @@ def _resolve_skill_commands_project() -> Optional[str]:
     return str(root) if root is not None else None
 
 
-def _load_skill_payload(skill_identifier: str, task_id: str | None = None) -> tuple[dict[str, Any], Path | None, str] | None:
-    """Load a skill by name/path and return (loaded_payload, skill_dir, display_name)."""
+def _load_skill_payload(
+    skill_identifier: str, task_id: str | None = None, *, respect_safe_worker: bool = True,
+) -> tuple[dict[str, Any], Path | None, str] | None:
+    """Load a skill by name/path and return (loaded_payload, skill_dir, display_name).
+    ``respect_safe_worker=False`` is for availability probing from a process whose own
+    safe-worker policy says nothing about the worker that will consume the pins."""
     from agent.safe_worker_policy import safe_worker_enabled
 
-    if safe_worker_enabled():
+    if respect_safe_worker and safe_worker_enabled():
         return None
     raw_identifier = (skill_identifier or "").strip()
     if not raw_identifier:
@@ -978,6 +982,65 @@ def build_preloaded_skills_prompt(
         disabled_as_missing=True, already_loaded=excluded_loaded_names,
     )
     return "\n\n".join(prompt_parts), loaded_names, missing
+
+
+def fatal_missing_skill_pins(
+    skill_identifiers: list[str], *, profile: str | None = None,
+) -> tuple[list[str], list[str]] | None:
+    """``(loaded_names, missing_identifiers)`` for kanban skills pins, resolved the way
+    ``build_preloaded_skills_prompt`` resolves them — not-found AND operator-disabled
+    count as missing — under *profile*'s home when given; ``None`` when availability
+    cannot be determined (unknown profile dir, unreadable skills subsystem) so callers
+    can fail open.
+
+    Resolution only, no prompt blocks rendered. Deliberately does NOT consult
+    ``safe_worker_enabled()`` (see ``_load_skill_payload``'s ``respect_safe_worker``):
+    the prober — the dispatcher tick or card creation — cannot know the policy frame an
+    eventual worker will run under; the worker-side ``kanban_skills_unavailable`` exit
+    is the authority there. Keep in lockstep with ``_load_skill_blocks``' disabled /
+    missing semantics; the lockstep test proves it against ``build_preloaded_skills_prompt``.
+    """
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    identifiers = [(raw or "").strip() for raw in skill_identifiers]
+    token = None
+    if profile is not None:
+        try:
+            from hermes_cli.profiles import get_profile_dir
+            home = get_profile_dir(profile)
+            if not home.is_dir():
+                return None
+            token = set_hermes_home_override(str(home))
+        except Exception:
+            logger.debug("skills-pin probe could not resolve profile home %r — failing open",
+                         profile, exc_info=True)
+            return None
+    try:
+        loaded_names: list[str] = []
+        missing: list[str] = []
+        seen: set[str] = set()
+        disabled = _disabled_skill_names()
+        for identifier in identifiers:
+            if not identifier or identifier in seen:
+                continue
+            seen.add(identifier)
+            payload = _load_skill_payload(identifier, respect_safe_worker=False)
+            if not payload:
+                missing.append(identifier)
+                continue
+            skill_name = payload[2]
+            if disabled and (skill_name in disabled or identifier in disabled
+                             or (":" in skill_name and skill_name.split(":", 1)[1] in disabled)):
+                missing.append(identifier)
+                continue
+            loaded_names.append(skill_name)
+        return loaded_names, missing
+    except Exception:
+        logger.debug("skills-pin availability probe failed — failing open", exc_info=True)
+        return None
+    finally:
+        if token is not None:
+            reset_hermes_home_override(token)
 
 
 def resolve_auto_load_skills(user_config: dict | None = None) -> list[str]:
