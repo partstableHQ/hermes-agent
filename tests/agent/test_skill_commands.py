@@ -855,3 +855,23 @@ class TestStackedSkillCommands:
         assert loaded == ["skill-a"]
         assert missing == ["gone"]
         assert "gone" in msg
+
+
+class TestFatalMissingSkillPins:
+    def test_lockstep_with_preload_resolution(self, tmp_path, monkeypatch):
+        """``fatal_missing_skill_pins`` must agree with ``build_preloaded_skills_prompt``'s
+        loaded/missing split — not-found AND operator-disabled count as missing — because
+        the dispatcher's spawn gate and ``create_task``'s rejection decide from it
+        (t_650419a5)."""
+        from agent.skill_commands import build_preloaded_skills_prompt, fatal_missing_skill_pins
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "real-skill")
+            _make_skill(tmp_path, "off-skill", body="SECRET DISABLED CONTENT.")
+            import agent.skill_utils as su
+            monkeypatch.setattr(su, "get_disabled_skill_names", lambda platform=None: {"off-skill"})
+            pins = ["real-skill", "off-skill", "ghost-skill"]
+            assert fatal_missing_skill_pins(pins) == build_preloaded_skills_prompt(pins)[1:]
+            # a fatal verdict (nothing resolved) is the gate's only trip condition:
+            assert fatal_missing_skill_pins(["ghost-skill"]) == ([], ["ghost-skill"])
+            assert fatal_missing_skill_pins(["real-skill", "ghost-skill"])[0] == ["real-skill"]

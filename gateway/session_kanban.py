@@ -300,6 +300,13 @@ def _run_worker_turns(agent, frame, history):
         return result
     except Exception as exc:
         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
+        if isinstance(exc, KanbanSkillsUnavailable):
+            # A pin/profile configuration error: book the dedicated exit so the dispatcher
+            # parks the card on this FIRST occurrence (kanban_db_dispatch
+            # _classify_dead_worker_exit) instead of requeueing into the same wall as a
+            # generic rc=1 crash (t_650419a5 crash-looped 4x exactly that way).
+            from hermes_cli.kanban_db import KANBAN_SKILLS_UNAVAILABLE_EXIT_CODE
+            code = KANBAN_SKILLS_UNAVAILABLE_EXIT_CODE
         raise
     finally:
         _record_worker_result(context, code, last_output)
@@ -408,11 +415,18 @@ def _stored_conversation(agent):
     return [message.as_openai_message() for message in store.messages.read_conversation(agent.session_id)]
 
 
+class KanbanSkillsUnavailable(ValueError):
+    """Every pinned skill failed to preload on the assignee profile (not found or operator-
+    disabled): the worker cannot run its card and no retry can — the pins or the profile
+    must change. Carries the offending identifiers so the crash reads truthfully."""
+
+
 def _run_task_turns(agent, frame, history, context):
     from agent.skill_commands import build_preloaded_skills_prompt
     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
     if missing and not loaded:
-        raise ValueError('kanban_skills_unavailable')
+        raise KanbanSkillsUnavailable('kanban_skills_unavailable: no pinned skill resolved ('
+                                      + ', '.join(missing) + ')')
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
     result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 
