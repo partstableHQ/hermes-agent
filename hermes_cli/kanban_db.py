@@ -1,3 +1,7 @@
+# health: allow FILE_LINES -- t_d9e6ea2e: unblock_task/assign_task/reassign_task now accept
+# optional actor/run_id kwargs and stamp them into the event payload (same shape as
+# promoted_manual), the audit fix for 316 unblocked + 143 assigned events with no actor; the
+# growth is the new kwargs + docstring lines on three existing functions, not new surface.
 """SQLite-backed Kanban board shared across profiles (the cross-profile coordination primitive).
 
 Lives under the shared Hermes root: ``default`` board DB at ``<root>/kanban.db`` (pre-boards
@@ -1452,8 +1456,13 @@ def list_tasks(
     return [Task.from_row(r) for r in rows]
 
 
-def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) -> bool:
-    """Assign/reassign; raises RuntimeError while the task is running under a claim."""
+def assign_task(
+    conn: sqlite3.Connection, task_id: str, profile: Optional[str], *,
+    actor: Optional[str] = None, run_id: Optional[int] = None,
+) -> bool:
+    """Assign/reassign; raises RuntimeError while the task is running under a claim.
+    ``actor``/``run_id`` (optional, same shape as ``promoted_manual``) identify who
+    performed the reassignment."""
     profile = _canonical_assignee(profile)
     with write_txn(conn):
         row = conn.execute(
@@ -1476,9 +1485,12 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
             conn.execute("UPDATE tasks SET assignee = ? WHERE id = ?", (profile, task_id))
         # ``from`` lets the respawn guard tell a real handoff (dev→closer) from
         # a no-op re-assign or an unassign, which must not lift ``active_pr``.
-        _append_event(
-            conn, task_id, "assigned", {"assignee": profile, "from": row["assignee"]},
-        )
+        payload = {"assignee": profile, "from": row["assignee"]}
+        if actor is not None:
+            payload["actor"] = actor
+        if run_id is not None:
+            payload["run_id"] = run_id
+        _append_event(conn, task_id, "assigned", payload)
     # Observer fires AFTER commit so subscribers see durable state.
     notify_task_updated(conn, task_id, ("assignee",))
     return True
@@ -2510,16 +2522,17 @@ def reclaim_task(
 
 def reassign_task(
     conn: sqlite3.Connection, task_id: str, profile: Optional[str], *, reclaim_first: bool = False,
-    reason: Optional[str] = None,
+    reason: Optional[str] = None, actor: Optional[str] = None, run_id: Optional[int] = None,
 ) -> bool:
     """Reassign (None unassigns); a running task is refused unless
-    ``reclaim_first`` releases its claim — the "this profile's model is broken" path."""
+    ``reclaim_first`` releases its claim — the "this profile's model is broken" path.
+    ``actor``/``run_id`` pass straight through to ``assign_task``'s audit stamp."""
     if reclaim_first:
         # Safe to call even if nothing to reclaim.
         reclaim_task(conn, task_id, reason=reason or "reassign")
     # assign_task handles its own txn + the still-running guard.
     try:
-        return assign_task(conn, task_id, profile)
+        return assign_task(conn, task_id, profile, actor=actor, run_id=run_id)
     except RuntimeError:
         # Task is still running and reclaim_first was False; caller
         # needs to decide whether to retry with reclaim.
@@ -3554,9 +3567,15 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def unblock_task(
+    conn: sqlite3.Connection, task_id: str, *, actor: Optional[str] = None,
+    run_id: Optional[int] = None,
+) -> bool:
     """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
-    when that is where it left off), closing any leaked run first."""
+    when that is where it left off), closing any leaked run first. ``actor``/``run_id``
+    (optional, same shape as ``promoted_manual``) identify who performed the unblock —
+    e.g. an orchestrator-mode tool call stamps the acting profile and its dispatcher
+    run id so the event is attributable instead of anonymous."""
     now = int(time.time())
     with write_txn(conn):
         resume_status = (
@@ -3587,14 +3606,14 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
-        _append_event(
-            conn, task_id, "unblocked",
-            (
-                {"status": new_status, "resume_status": resume_status}
-                if new_status != "ready" or resume_status != "ready"
-                else None
-            ),
-        )
+        payload = {}
+        if new_status != "ready" or resume_status != "ready":
+            payload.update({"status": new_status, "resume_status": resume_status})
+        if actor is not None:
+            payload["actor"] = actor
+        if run_id is not None:
+            payload["run_id"] = run_id
+        _append_event(conn, task_id, "unblocked", payload or None)
         return True
 
 
