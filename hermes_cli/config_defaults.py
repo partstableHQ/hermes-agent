@@ -1,3 +1,6 @@
+# health: allow FILE_LINES -- t_d9e6ea2e: one new DEFAULT_CONFIG key,
+# kanban.orchestrator_in_dispatched_runs (default False), for the tony-lean-only
+# orchestrator-gate opt-in (tools/kanban_tools.py); documents the key for `hermes config`/setup.
 """Default configuration data for Hermes Agent: DEFAULT_CONFIG and OPTIONAL_ENV_VARS.
 
 Pure-data leaf module — must not import from hermes_cli.config. Comments are the user-facing
@@ -1892,6 +1895,14 @@ DEFAULT_CONFIG = {
         # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
         # Does not control the decomposer LLM path (see auxiliary.kanban_decomposer).
         "orchestrator_profile": "",
+        # Opt-in, per profile: let THIS profile's own board-dispatched workers see the
+        # board-routing tools (kanban_list, kanban_unblock) and mutate a sibling card through
+        # kanban_unblock specifically, instead of the normal hard refusal
+        # ("kanban_unblock is orchestrator-only"). Lifecycle tools (kanban_complete/block/etc.)
+        # are unaffected -- a worker still cannot touch a card that isn't its own HERMES_KANBAN_TASK
+        # through those. Default False; set True only in the config.yaml of a profile that is
+        # genuinely a board orchestrator running as a dispatched worker (e.g. tony-lean).
+        "orchestrator_in_dispatched_runs": False,
         # Assignee when the orchestrator can't match one to an installed profile; "" = default
         # profile. A task never ends up with assignee=None.
         "default_assignee": "",

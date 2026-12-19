@@ -80,13 +80,26 @@ def _is_dispatcher_owned_worker() -> bool:
     return _delegation_ctx("is_dispatcher_owned_worker_context", True)
 
 
+def _orchestrator_in_dispatched_runs_enabled() -> bool:
+    """Config opt-in (default False): lets THIS profile's own board-dispatched
+    workers see board-routing tools (``kanban_unblock``) and mutate a sibling
+    card through them. Per-profile config key (``kanban.orchestrator_in_dispatched_runs``)
+    read via the normal profile config, so only a profile whose own
+    ``config.yaml`` sets it true is affected — every other profile keeps the
+    existing hard refusal, byte for byte."""
+    try:
+        return bool(cfg_get(load_config(), "kanban", "orchestrator_in_dispatched_runs", default=False))
+    except Exception:  # health: allow BLE001 -- same fail-safe shape as _profile_has_kanban_toolset above; a config read must never crash a tool-visibility check
+        return False
+
+
 def _visible(*, to_env_worker: bool) -> bool:
     """check_fn core: never for delegate children; dispatcher-spawned env workers
     (HERMES_KANBAN_TASK) per flag; else the profile toolset decides."""
     if _is_delegated_child_context():
         return False
     if os.environ.get("HERMES_KANBAN_TASK") and _is_dispatcher_owned_worker():
-        return to_env_worker
+        return to_env_worker or _orchestrator_in_dispatched_runs_enabled()
     return _profile_has_kanban_toolset()
 
 
@@ -241,13 +254,26 @@ def _worker_run_id(task_id: str) -> Optional[int]:
         return None
 
 
+def _own_run_id() -> Optional[int]:
+    """This process's own dispatcher run id, when running as a board-dispatched
+    worker — regardless of which task_id a tool call targets. The audit identity
+    for an action this run performs on another card (e.g. an orchestrator-mode
+    sibling unblock), where ``_worker_run_id(tid)`` would return None because
+    ``tid`` isn't this worker's own HERMES_KANBAN_TASK."""
+    raw = os.environ.get("HERMES_KANBAN_RUN_ID")
+    try:
+        return int(raw) if raw else None
+    except ValueError:
+        return None
+
+
 def _stamp_worker_session_metadata(task_id: str, metadata: Optional[dict]) -> Optional[dict]:
     """Add trusted worker session id metadata for this worker's own task."""
     session_id = _own_task_env(task_id, "HERMES_SESSION_ID")
     return {**(metadata or {}), "worker_session_id": session_id} if session_id else metadata
 
 
-def _enforce_worker_task_ownership(tid: str) -> None:
+def _enforce_worker_task_ownership(tid: str, *, allow_orchestrator_sibling: bool = False) -> None:
     """A dispatcher-spawned worker may only mutate its own HERMES_KANBAN_TASK; a
     prompt-injected ``task_id`` must not corrupt sibling/cross-tenant runs.
     Orchestrators (toolset enabled, no env task) legitimately route child tasks.
@@ -255,9 +281,16 @@ def _enforce_worker_task_ownership(tid: str) -> None:
     Tools like ``kanban_complete`` / ``kanban_block`` / ``kanban_heartbeat`` mutate run-lifecycle state, so
     a buggy or prompt-injected worker that passed an explicit ``task_id`` for some other task could corrupt
     sibling or cross-tenant runs (see #19534).
+
+    ``allow_orchestrator_sibling`` is for board-routing tools only (``kanban_unblock``):
+    a profile opted into ``kanban.orchestrator_in_dispatched_runs`` may mutate a sibling
+    id from its own dispatched run through those tools specifically. Every other caller
+    (every lifecycle tool, every non-opted profile) keeps refusing siblings outright.
     """
     env_tid = os.environ.get("HERMES_KANBAN_TASK")
     if env_tid and tid != env_tid:
+        if allow_orchestrator_sibling and _orchestrator_in_dispatched_runs_enabled():
+            return
         raise _Reject(
             f"worker is scoped to task {env_tid}; refusing to mutate {tid}. Use kanban_comment "
             f"to hand off information to other tasks, or kanban_create to spawn follow-up work.")
@@ -300,8 +333,10 @@ def _worker_guard(tool_name: str, args: dict) -> str:
 
 def _require_orchestrator_tool(tool_name: str) -> None:
     """The check_fn already hides orchestrator tools from workers; this catches
-    a stale registration or test harness routing a worker here anyway."""
-    if os.environ.get("HERMES_KANBAN_TASK"):
+    a stale registration or test harness routing a worker here anyway. A profile
+    opted into ``kanban.orchestrator_in_dispatched_runs`` is exempt on its own
+    dispatched runs; every other worker keeps the refusal, byte for byte."""
+    if os.environ.get("HERMES_KANBAN_TASK") and not _orchestrator_in_dispatched_runs_enabled():
         raise _Reject(
             f"{tool_name} is orchestrator-only; dispatcher-spawned workers must use "
             "kanban_complete, kanban_request_review, kanban_request_changes, kanban_block, "
@@ -1265,9 +1300,10 @@ def _handle_unblock(args: dict, **kw) -> str:
     tid = args.get("task_id")
     _check(tid, "task_id is required")
     tid = str(tid)
-    _enforce_worker_task_ownership(tid)
+    _enforce_worker_task_ownership(tid, allow_orchestrator_sibling=True)
     with _board(args.get("board")) as (kb, conn):
-        _check(kb.unblock_task(conn, tid), f"could not unblock {tid} (not blocked or unknown)")
+        _check(kb.unblock_task(conn, tid, actor=_persisted_identity(), run_id=_own_run_id()),
+               f"could not unblock {tid} (not blocked or unknown)")
         return _ok(task_id=tid, **_fields(kb.get_task(conn, tid), ("status",)))
 
 

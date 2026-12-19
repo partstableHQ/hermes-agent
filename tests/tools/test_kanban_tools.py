@@ -9,6 +9,7 @@ Verifies:
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -1030,6 +1031,186 @@ def test_worker_unblock_rejects_foreign_task_id(worker_env):
         assert kb.get_task(conn, other).status == "blocked"
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator-mode config gate (kanban.orchestrator_in_dispatched_runs, t_d9e6ea2e)
+# ---------------------------------------------------------------------------
+#
+# Default False: every profile keeps the exact "orchestrator-only" /
+# "refusing to mutate" refusal pinned above (test_worker_unblock_rejects_foreign_task_id).
+# A profile that opts in via config.yaml (`kanban: {orchestrator_in_dispatched_runs: true}`)
+# may use kanban_unblock (and see kanban_list) from its OWN dispatched run, including
+# on a sibling card — but ONLY through those two board-routing tools; every lifecycle
+# tool (kanban_complete/block/heartbeat/...) keeps refusing a sibling id even for an
+# opted-in profile.
+
+
+def _enable_orchestrator_opt_in(monkeypatch):
+    from tools import kanban_tools as kt
+    monkeypatch.setattr(
+        kt, "load_config", lambda: {"kanban": {"orchestrator_in_dispatched_runs": True}})
+
+
+def test_orchestrator_tools_hidden_from_dispatched_worker_by_default(worker_env):
+    """Schema-level pin of the default: a dispatched worker's schema has
+    neither kanban_unblock nor kanban_list, with no opt-in configured."""
+    from tools.registry import invalidate_check_fn_cache, registry
+    invalidate_check_fn_cache()
+    schema = registry.get_definitions({"kanban_unblock", "kanban_list", "kanban_comment"}, quiet=True)
+    names = {s["function"].get("name") for s in schema if "function" in s}
+    assert "kanban_unblock" not in names
+    assert "kanban_list" not in names
+    assert "kanban_comment" in names  # sanity: the gate isn't hiding everything
+
+
+def test_orchestrator_tools_visible_to_dispatched_worker_when_opted_in(monkeypatch, worker_env):
+    """The opt-in flips tool VISIBILITY for this worker's own dispatched run."""
+    _enable_orchestrator_opt_in(monkeypatch)
+    from tools.registry import invalidate_check_fn_cache, registry
+    invalidate_check_fn_cache()
+    schema = registry.get_definitions({"kanban_unblock", "kanban_list"}, quiet=True)
+    names = {s["function"].get("name") for s in schema if "function" in s}
+    assert "kanban_unblock" in names
+    assert "kanban_list" in names
+
+
+def test_unblock_sibling_allowed_when_orchestrator_opt_in_enabled(monkeypatch, worker_env):
+    """The one grant this PR makes: an opted-in profile's dispatched worker can
+    unblock a SIBLING card through kanban_unblock, and the event is attributed
+    to the acting profile + its dispatcher run id (the audit fix)."""
+    _enable_orchestrator_opt_in(monkeypatch)
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        other = kb.create_task(conn, title="blocked sibling", assignee="peer")
+        kb.block_task(conn, other, reason="waiting")
+    finally:
+        conn.close()
+
+    from tools import kanban_tools as kt
+    out = kt._handle_unblock({"task_id": other})
+    d = json.loads(out)
+    assert d.get("ok") is True, out
+    assert d["status"] == "ready"
+
+    conn = kbc.connect()
+    try:
+        task = kb.get_task(conn, other)
+        assert task is not None and task.status == "ready"
+        events = [e for e in kb.list_events(conn, other) if e.kind == "unblocked"]
+    finally:
+        conn.close()
+    assert events
+    payload = events[-1].payload
+    assert payload is not None
+    # Audit: the opted-in worker's own identity + run id landed on the event,
+    # even though it mutated a card that isn't its own HERMES_KANBAN_TASK.
+    assert payload["actor"] == "test-worker"
+    assert str(payload["run_id"]) == os.environ["HERMES_KANBAN_RUN_ID"]
+
+
+def test_lifecycle_tool_still_refuses_sibling_even_when_opted_in(monkeypatch, worker_env):
+    """v1 scope: the opt-in ONLY relaxes the board-routing tools. kanban_complete
+    (a lifecycle tool) must keep refusing a sibling id for an opted-in profile
+    exactly as it does for everyone else — the 'builders stay refused' assertion
+    extended to the opted-in profile's OTHER tools."""
+    _enable_orchestrator_opt_in(monkeypatch)
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        other = kb.create_task(conn, title="sibling", assignee="peer")
+        conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (other,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    from tools import kanban_tools as kt
+    out = kt._handle_complete({"task_id": other, "summary": "HIJACK"})
+    d = json.loads(out)
+    assert d.get("ok") is not True
+    assert "refusing to mutate" in d.get("error", "")
+
+    conn = kbc.connect()
+    try:
+        task = kb.get_task(conn, other)
+        assert task is not None and task.status == "ready"
+    finally:
+        conn.close()
+
+
+def test_unblock_sibling_still_refused_when_opt_in_explicitly_false(monkeypatch, worker_env):
+    """Explicit False (not just the key's absence) behaves identically to the
+    default — the opt-in is genuinely opt-in, not merely 'unset'."""
+    from tools import kanban_tools as kt
+    monkeypatch.setattr(
+        kt, "load_config", lambda: {"kanban": {"orchestrator_in_dispatched_runs": False}})
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        other = kb.create_task(conn, title="blocked sibling", assignee="peer")
+        kb.block_task(conn, other, reason="waiting")
+    finally:
+        conn.close()
+
+    out = kt._handle_unblock({"task_id": other})
+    d = json.loads(out)
+    err = d.get("error", "")
+    assert "orchestrator-only" in err or "refusing to mutate" in err
+
+    conn = kbc.connect()
+    try:
+        task = kb.get_task(conn, other)
+        assert task is not None and task.status == "blocked"
+    finally:
+        conn.close()
+
+
+def test_live_orchestrator_unblock_stamps_actor_without_run_id(monkeypatch, tmp_path):
+    """A live/interactive orchestrator session (no HERMES_KANBAN_TASK at all,
+    the status quo path marketing/Jo already use) gets the SAME audit fix:
+    actor is stamped even though there's no dispatcher run id to attach."""
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROFILE", "marketing")
+    from pathlib import Path as _Path
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="blocked", assignee="worker")
+        kb.block_task(conn, tid, reason="waiting")
+    finally:
+        conn.close()
+
+    from tools import kanban_tools as kt
+    out = kt._handle_unblock({"task_id": tid})
+    d = json.loads(out)
+    assert d.get("ok") is True, out
+
+    conn = kbc.connect()
+    try:
+        events = [e for e in kb.list_events(conn, tid) if e.kind == "unblocked"]
+    finally:
+        conn.close()
+    assert events
+    payload = events[-1].payload
+    assert payload is not None
+    assert payload["actor"] == "marketing"
+    assert "run_id" not in payload
 
 
 def test_orchestrator_complete_any_task_allowed(monkeypatch, tmp_path):
