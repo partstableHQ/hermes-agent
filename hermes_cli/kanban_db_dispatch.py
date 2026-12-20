@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import signal
@@ -126,6 +127,11 @@ class DispatchResult:
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
+    skipped_safeguard_capped: list[tuple[str, str, str]] = field(default_factory=list)
+    """``(task_id, assignee, reason)`` deferred by the fleet-safeguard spawn-time
+    gate (seat_cap_non_checker / seat_checker_reserved / zai_concurrency_cap read
+    from FLEET_SAFEGUARD_CONFIG). Picked up on a later tick; the gate re-counts
+    running work fresh each tick, so cards release the moment slots free."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -2072,12 +2078,90 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
+# CEO reset 2026-12-20: fleet-safeguard seat/zai caps enforced AT SPAWN TIME by
+# the dispatcher itself. Previously they applied only via the external poller's
+# hold tick (~5 min cadence), leaving a minutes-wide window in which the
+# dispatcher could spawn past the caps. Config: FLEET_SAFEGUARD_CONFIG
+# (default /opt/winston-feedback-poller/fleet-safeguard.json). A cap of 0 or an
+# unreadable config disables that specific check — fail-open, so a missing or
+# zeroed config can never deadlock dispatch.
+# Undo: restore kanban_db_dispatch.py.bak-20261220-presafeguard
+_SAFEGUARD_CONFIG_PATH = os.environ.get(
+    "FLEET_SAFEGUARD_CONFIG", "/opt/winston-feedback-poller/fleet-safeguard.json"
+)
+
+
+class _SafeguardSpawnGate:
+    """Spawn-time enforcement of the fleet-safeguard seat + zai caps.
+
+    Counts running tasks by class (checker profile vs others; zai-effective vs
+    others) from the same per-assignee running map the per-profile cap uses, so
+    spawns consumed earlier in the same tick count exactly like its own.
+    """
+
+    def __init__(self, cfg: dict, per_profile_running: dict[str, int]):
+        self.zai_cap = int(cfg.get("zai_concurrency_cap") or 0)
+        self.nonchecker_cap = int(cfg.get("seat_cap_non_checker") or 0)
+        self.checker_cap = int(cfg.get("seat_checker_reserved") or 0)
+        self.qc_profile = (cfg.get("qc_profile") or "").strip()
+        self.per_profile_running = per_profile_running
+        self._zai_cache: dict[str, bool] = {}
+
+    @classmethod
+    def load(cls, per_profile_running: dict[str, int]) -> Optional["_SafeguardSpawnGate"]:
+        try:
+            with open(_SAFEGUARD_CONFIG_PATH) as fh:
+                cfg = json.load(fh)
+        except Exception as exc:
+            print(
+                f"kanban dispatcher: fleet-safeguard config unreadable ({exc}); "
+                "spawn-time seat/zai caps disabled this tick",
+                file=sys.stderr,
+            )
+            return None
+        return cls(cfg, per_profile_running)
+
+    def _is_zai(self, profile: str) -> bool:
+        """Conservative: unknown/missing/auto providers COUNT toward the zai cap
+        so an unlisted profile can never bypass it; only an explicit non-zai
+        provider opts out. Cached per gate instance (one per dispatch tick)."""
+        cached = self._zai_cache.get(profile)
+        if cached is None:
+            provider = ""
+            try:
+                with open(f"/root/.hermes/profiles/{profile}/config.yaml") as fh:
+                    for line in fh:
+                        if line.strip().startswith("provider:"):
+                            provider = line.split(":", 1)[1].strip()
+                            break
+            except OSError:
+                pass
+            cached = provider not in ("anthropic", "openai", "google", "solstice", "nous")
+            self._zai_cache[profile] = cached
+        return cached
+
+    def evaluate(self, assignee: str) -> Optional[str]:
+        """Return a hold reason when ``assignee`` would exceed a cap, else None."""
+        running = self.per_profile_running
+        checker_running = running.get(self.qc_profile, 0) if self.qc_profile else 0
+        nonchecker_running = sum(v for k, v in running.items() if k != self.qc_profile)
+        zai_running = sum(v for k, v in running.items() if self._is_zai(k))
+        if self.qc_profile and assignee == self.qc_profile:
+            if self.checker_cap and checker_running >= self.checker_cap:
+                return f"seat_checker_reserved at cap ({checker_running}/{self.checker_cap})"
+        elif self.nonchecker_cap and nonchecker_running >= self.nonchecker_cap:
+            return f"seat_cap_non_checker at cap ({nonchecker_running}/{self.nonchecker_cap})"
+        if self.zai_cap and self._is_zai(assignee) and zai_running >= self.zai_cap:
+            return f"zai_concurrency_cap at cap ({zai_running}/{self.zai_cap})"
+        return None
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
     assignee: str,
     result: DispatchResult,
-    *,
+    *, 
     lane: str,
     dry_run: bool,
     ttl_seconds: Optional[int],
@@ -2086,6 +2170,7 @@ def _dispatch_lane_task(
     spawn_fn,
     per_profile_cap: Optional[int],
     per_profile_running: dict[str, int],
+    safeguard_gate: Optional["_SafeguardSpawnGate"] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -2119,6 +2204,13 @@ def _dispatch_lane_task(
         current = per_profile_running.get(assignee, 0)
         if current >= per_profile_cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
+            return False
+    # Fleet-safeguard seat/zai caps at spawn time (CEO reset 2026-12-20): same
+    # running map the per-profile cap uses, so earlier spawns this tick count.
+    if safeguard_gate is not None:
+        reason = safeguard_gate.evaluate(assignee)
+        if reason is not None:
+            result.skipped_safeguard_capped.append((task_id, assignee, reason))
             return False
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
@@ -2431,6 +2523,7 @@ def _dispatch_once_locked(
         and max_in_progress_per_profile > 0
     ) else None
     per_profile_running: dict[str, int] = {}
+    _safeguard_spawn_gate = _SafeguardSpawnGate.load(per_profile_running)
     if per_profile_cap is not None:
         for prow in conn.execute(
             "SELECT assignee, COUNT(*) AS n FROM tasks "
@@ -2452,6 +2545,7 @@ def _dispatch_once_locked(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        safeguard_gate=_safeguard_spawn_gate,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
