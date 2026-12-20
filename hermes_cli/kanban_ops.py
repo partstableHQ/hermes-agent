@@ -74,10 +74,19 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             kbd._positive_int(_kanban_cfg.get("max_in_progress"), None)
         )
         # CLI --max is the more explicit signal, so it wins over kanban.max_spawn.
+        # kanban.max_spawn: 0 is MEANINGFUL (Hermes docs: pause — no spawns at
+        # all), so the config value must NOT go through _positive_int (which
+        # maps 0 -> None = uncapped). Accept any non-negative int; negatives
+        # and non-ints fall back to uncapped.
         cli_max = getattr(args, "max", None)
-        max_spawn = (
-            cli_max if cli_max is not None else kbd._positive_int(_kanban_cfg.get("max_spawn"), None)
-        )
+        _raw_spawn = _kanban_cfg.get("max_spawn")
+        try:
+            _cfg_spawn = int(_raw_spawn) if _raw_spawn is not None else None
+        except (TypeError, ValueError):
+            _cfg_spawn = None
+        if _cfg_spawn is not None and _cfg_spawn < 0:
+            _cfg_spawn = None
+        max_spawn = cli_max if cli_max is not None else _cfg_spawn
     except Exception:
         default_assignee = max_in_progress_per_profile = max_in_progress = None
         max_spawn = getattr(args, "max", None)
