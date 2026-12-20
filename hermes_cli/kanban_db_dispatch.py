@@ -1113,14 +1113,16 @@ def _classify_dead_worker_exit(
             protocol_violation=True,
         )
     if kind == "rate_limited":
-        # Quota wall — NOT a task failure. Release to the source phase and do
-        # NOT count a failure so a long quota window can't trip the breaker.
+        # CEO reset 2026-12-20: a provider refusal (zai 1302/429) is a FAILURE.
+        # No neutral requeue and no 300s rate-limit cooldown: the run records
+        # as a crash, the card's consecutive_failures increments, and the
+        # breaker stops the card after kanban.failure_limit (2).
+        # Undo: restore kanban_db_dispatch.py.bak-20261220-* (neutral requeue).
         return _DeadWorker(
             kind, code,
-            f"pid {pid} exited rate-limited (quota wall) — requeued without counting a failure",
-            "rate_limited",
-            {"pid": pid, "claimer": claimer, "exit_code": code},
-            rate_limited=True,
+            f"pid {pid} exited rate-limited (quota wall, exit {code}) — provider refusal counts as a failure (CEO reset 2026-12-20)",
+            "crashed",
+            {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "provider_refusal": True},
         )
     if kind == "terminal_provider":
         # The worker classified its own provider failure as unhealable (credential
