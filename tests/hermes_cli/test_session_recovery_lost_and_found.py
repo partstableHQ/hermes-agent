@@ -240,7 +240,13 @@ def test_unreadable_schema_without_cli_names_the_sqlite3_requirement(
 
     from persistence.sqlite.admin import _lost_and_found as laf
 
+    # Stub a genuinely absent CLI: find_sqlite3_cli() returns None AND the
+    # refusal it records is "missing". Stubbing only the finder would leave
+    # whatever refusal the real probe recorded at import (HAVE_SQLITE3_CLI);
+    # on a runner whose sqlite3 has the WAL-reset bug that is
+    # "wal_reset_vulnerable", which takes the other error branch.
     monkeypatch.setattr(laf, "find_sqlite3_cli", lambda: None)
+    monkeypatch.setattr(laf, "_last_cli_refusal", {"reason": "missing"})
     with pytest.raises(SessionRecoverySourceError) as excinfo:
         recover_session_database(
             source,
