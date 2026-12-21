@@ -14,6 +14,7 @@ import time
 import pytest
 
 from approval import gate as approval
+from approval.detection import parser_budget as _parser_budget
 from approval.gate import detect_dangerous_command, detect_hardline_command
 
 
@@ -219,16 +220,31 @@ class TestPowerShellPositionalScriptAndAbbreviatedSwitches:
         assert not _is_dangerous(cmd), cmd
 
 
-    @pytest.mark.parametrize("command", [
-        'echo "' + "wmic shadowcopy " * 2000 + 'list"; echo ok',
-        'echo "' + "ssh -x " * 2000 + 'cat"; echo ok',
-        "; ssh -x" * 3000,
-        "\n ssh -x" * 3000,
-    ])
-    def test_repeated_launcher_words_scan_in_linear_time(self, command):
-        start = time.perf_counter()
-        assert not _is_dangerous(command)
-        assert time.perf_counter() - start < 2, command[:30]
+    @pytest.mark.parametrize("build, n", [
+        (lambda n: 'echo "' + "wmic shadowcopy " * n + 'list"; echo ok', 1000),
+        (lambda n: 'echo "' + "ssh -x " * n + 'cat"; echo ok', 1000),
+        (lambda n: "; ssh -x" * n, 1500),
+        (lambda n: "\n ssh -x" * n, 1500),
+    ], ids=["wmic-quoted", "ssh-quoted", "semicolon-ssh", "newline-ssh"])
+    def test_repeated_launcher_words_scan_in_linear_time(self, build, n):
+        # Scaling, not wall-clock: a fixed 2 s limit flaked on slow CI runners
+        # while the scan itself stayed linear. Doubling the input must roughly
+        # double the time (a quadratic backtrack would quadruple it), and a
+        # generous hard cap still catches an outright hang.
+        def best_of_3(command: str) -> float:
+            timings = []
+            for _ in range(3):
+                # The hardline scan's per-command result is memoized; drop it so
+                # every repetition does the full scan.
+                _parser_budget._scans.clear()
+                start = time.perf_counter()
+                assert not _is_dangerous(command), command[:30]
+                timings.append(time.perf_counter() - start)
+            return min(timings)
+
+        single, double = best_of_3(build(n)), best_of_3(build(2 * n))
+        assert single < 20 and double < 20, (single, double)
+        assert double / single < 3.5, (single, double)
 
 
 class TestDriveLetterRoots:
