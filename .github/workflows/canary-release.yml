@@ -11,11 +11,12 @@ name: Canary Release
 # running canary has conclusion=cancelled if a newer one supersedes it; only
 # conclusion=failure is a canary failure signal.
 
-on:
-  schedule:
-    - cron: "41 6 * * *" # daily, 06:41 UTC
-  workflow_dispatch:
+on: workflow_dispatch
 
+# DISABLED 2026-12-21 (CEO order): this repo is the partstableHQ fork, not upstream.
+# Scheduled/release triggers burned the hosted-minute budget (a scheduled run queued 64h+)
+# and run nothing useful here. Trigger reduced to manual workflow_dispatch only.
+# Undo: revert this commit.
 permissions:
   contents: write # tag push + release create/delete for prune
   actions: write # release.py dispatches the desktop build

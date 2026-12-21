@@ -11,11 +11,12 @@ name: Skills Index Freshness Check
 # it fetches /docs/api/plugins.json with a browser's Origin header and files
 # its own issue when a browser would block the fetch.
 
-on:
-  schedule:
-    - cron: '0 */4 * * *'
-  workflow_dispatch:
+on: workflow_dispatch
 
+# DISABLED 2026-12-21 (CEO order): this repo is the partstableHQ fork, not upstream.
+# Scheduled/release triggers burned the hosted-minute budget (a scheduled run queued 64h+)
+# and run nothing useful here. Trigger reduced to manual workflow_dispatch only.
+# Undo: revert this commit.
 permissions:
   contents: read
   issues: write

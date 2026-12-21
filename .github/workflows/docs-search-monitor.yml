@@ -14,14 +14,12 @@ name: Docs Search Monitor
 # reason as an `::error::` annotation. Alerting lives with whoever subscribes
 # to the repository's `workflow_run` webhook events for this file.
 
-on:
-  schedule:
-    - cron: '17 */6 * * *'
-  workflow_run:
-    workflows: ['Deploy Site']
-    types: [completed]
-  workflow_dispatch:
+on: workflow_dispatch
 
+# DISABLED 2026-12-21 (CEO order): this repo is the partstableHQ fork, not upstream.
+# Scheduled/release triggers burned the hosted-minute budget (a scheduled run queued 64h+)
+# and run nothing useful here. Trigger reduced to manual workflow_dispatch only.
+# Undo: revert this commit.
 permissions:
   contents: read
 

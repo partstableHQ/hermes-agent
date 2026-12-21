@@ -11,17 +11,12 @@ name: Live provider canaries
 #   LIVE_OPENROUTER_API_KEY, LIVE_ANTHROPIC_API_KEY, LIVE_NOUS_API_KEY,
 #   LIVE_OPENAI_API_KEY, LIVE_GEMINI_API_KEY, LIVE_XAI_API_KEY
 
-on:
-  push:
-    tags:
-      - "v*"  # release gate
-  workflow_dispatch:
-    inputs:
-      filter:
-        description: "pytest -k expression (e.g. 'openrouter-anthropic or models_listing')"
-        required: false
-        default: ""
+on: workflow_dispatch
 
+# DISABLED 2026-12-21 (CEO order): this repo is the partstableHQ fork, not upstream.
+# Scheduled/release triggers burned the hosted-minute budget (a scheduled run queued 64h+)
+# and run nothing useful here. Trigger reduced to manual workflow_dispatch only.
+# Undo: revert this commit.
 permissions:
   contents: read
 
