@@ -42,7 +42,7 @@ jobs:
     name: Python lints
     # A frontend-only push has nothing to check here (the ratchet is PR-only).
     if: inputs.python || inputs.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, api-ci]
     timeout-minutes: 20
     steps:
       - name: Checkout code

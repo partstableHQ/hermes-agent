@@ -48,7 +48,7 @@ jobs:
     # ubuntu-latest — 4 vCPU. Worker count below now follows the real
     # runner instead of the old pool's size.)
     name: Run tests (${{ matrix.slice }}/3)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, api-ci]
     timeout-minutes: 90
     strategy:
       fail-fast: false
