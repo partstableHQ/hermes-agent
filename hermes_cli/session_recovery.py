@@ -1065,10 +1065,14 @@ def _recover_via_lost_and_found(
     (shell-only, not in Python's ``sqlite3``) rebuilds rows into a scratch lost_and_found database which
     is then heuristically mapped into a fresh current-schema database."""
     from hermes_cli.session_lost_and_found import (
-        SQLITE3_CLI_GUIDANCE, LostAndFoundError, find_sqlite3_cli, find_sqlite3_cli_refusal, map_lost_and_found_rows,
-        rebuild_fts_indexes, run_cli_lost_and_found_recover, stub_missing_parent_sessions,
+        SQLITE3_CLI_GUIDANCE, LostAndFoundError, clear_sqlite3_cli_refusal, find_sqlite3_cli,
+        find_sqlite3_cli_refusal, map_lost_and_found_rows, rebuild_fts_indexes,
+        run_cli_lost_and_found_recover, stub_missing_parent_sessions,
     )
     missing = ", ".join(missing_required)
+    # Clear any prior in-process refusal before probing so a stubbed/overridden
+    # find_sqlite3_cli() returning None cannot inherit an earlier call's refusal.
+    clear_sqlite3_cli_refusal()
     sqlite3_bin = find_sqlite3_cli()
     if sqlite3_bin is None:
         refusal = find_sqlite3_cli_refusal()

@@ -239,6 +239,70 @@ def test_unreadable_schema_without_cli_names_the_sqlite3_requirement(
     assert not output.exists()
 
 
+def test_unreadable_schema_without_cli_ignores_stale_wal_reset_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prior WAL-reset refusal cached in-process (e.g. from import-time
+    capability probing on Ubuntu's sqlite3 3.45.1) must not leak into a later
+    recovery attempt whose finder returns None without recording a refusal."""
+    source = tmp_path / "schemaless-stale.db"
+    output = tmp_path / "schemaless-stale-recovered.db"
+    _make_schema_unreadable_source(source)
+
+    import hermes_cli.session_lost_and_found as laf
+
+    monkeypatch.setattr(laf.shutil, "which", lambda _name: "/usr/bin/sqlite3")
+    monkeypatch.setattr(laf, "_cli_supports_recover", lambda _bin: True)
+    monkeypatch.setattr(laf, "_parse_sqlite3_cli_version", lambda _bin: (3, 45, 1))
+    assert laf.find_sqlite3_cli() is None
+    assert laf.find_sqlite3_cli_refusal()["reason"] == "wal_reset_vulnerable"
+
+    monkeypatch.setattr(laf, "find_sqlite3_cli", lambda: None)
+    with pytest.raises(SessionRecoverySourceError) as excinfo:
+        recover_session_database(
+            source,
+            output,
+            work_dir=tmp_path,
+            allow_partial=True,
+        )
+    message = str(excinfo.value)
+    assert "sessions" in message and "messages" in message
+    assert "sqlite3" in message
+    assert ".recover" in message
+    assert "WAL-reset" not in message
+    assert not output.exists()
+
+
+def test_unreadable_schema_with_wal_reset_vulnerable_cli_reports_wal_reset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When find_sqlite3_cli() itself refuses a WAL-reset-vulnerable shell on
+    PATH, recovery must still report that refusal."""
+    source = tmp_path / "schemaless-vuln.db"
+    output = tmp_path / "schemaless-vuln-recovered.db"
+    _make_schema_unreadable_source(source)
+
+    import hermes_cli.session_lost_and_found as laf
+
+    monkeypatch.setattr(laf.shutil, "which", lambda _name: "/usr/bin/sqlite3")
+    monkeypatch.setattr(laf, "_cli_supports_recover", lambda _bin: True)
+    monkeypatch.setattr(laf, "_parse_sqlite3_cli_version", lambda _bin: (3, 45, 1))
+    with pytest.raises(SessionRecoverySourceError) as excinfo:
+        recover_session_database(
+            source,
+            output,
+            work_dir=tmp_path,
+            allow_partial=True,
+        )
+    message = str(excinfo.value)
+    assert "3.45.1" in message
+    assert "WAL-reset" in message
+    assert "sessions" in message and "messages" in message
+    assert not output.exists()
+
+
 @pytest.mark.skipif(
     not HAVE_SQLITE3_CLI,
     reason="sqlite3 CLI not on PATH; .recover is a shell-only feature",
