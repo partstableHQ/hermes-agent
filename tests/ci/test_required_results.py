@@ -36,10 +36,11 @@ def test_status_policy(job, result, ordinary, excluded, release):
 
 
 @pytest.mark.parametrize("lane,jobs", [
-    ("python", ("tests", "tests-os")),
-    ("e2e", ("tests", "tests-os")),
-    ("e2e_upgrade", ("tests", "tests-os")),
-    ("desktop_updater", ("tests-os",)),
+    # partstableHQ (Linux-only): tests-os (macOS/Windows) is off and excluded; desktop_updater's
+    # only consumer was its Windows lane, so it has no consumer to require here.
+    ("python", ("tests",)),
+    ("e2e", ("tests",)),
+    ("e2e_upgrade", ("tests",)),
     ("e2e_desktop_update", ("e2e-desktop-update",)),
     ("remote_backends", ("remote-backends",)),
     ("catalog", ("catalog-tests",)),
@@ -61,7 +62,7 @@ def test_selected_update_consumers_must_succeed(lane, jobs, result):
 def test_release_exclusion_policy():
     # The PR-only checks are steps of repo-guards, which runs on every event: a release run
     # where it skipped never ran them at all, so only the deferred Desktop E2E may skip.
-    assert required_results.EXCLUDED_JOBS == {"e2e-desktop"}
+    assert required_results.EXCLUDED_JOBS == {"e2e-desktop", "tests-os"}  # tests-os: Linux-only fork
 
 
 @pytest.mark.parametrize("needs", [{}, None])

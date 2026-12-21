@@ -23,7 +23,7 @@ import sys
 from typing import Any
 
 # The deferred Desktop E2E: the only skip a strict run tolerates.
-DEFERRED_JOBS = ("e2e-desktop",)
+DEFERRED_JOBS = ("e2e-desktop", "tests-os")  # tests-os: macOS/Windows only; off on partstableHQ (Linux-only)
 EXCLUDED_JOBS = frozenset(DEFERRED_JOBS)
 
 NEEDS_JSON_OUTPUT = "needs-json"
@@ -34,7 +34,6 @@ NEEDS_JSON_OUTPUT = "needs-json"
 # rather than a release.
 _UPDATE_CONSUMER_LANES = {
     "tests": ("python", "e2e", "e2e_upgrade"),
-    "tests-os": ("python", "desktop_updater", "e2e", "e2e_upgrade"),
     "e2e-desktop-update": ("e2e_desktop_update",),
     "remote-backends": ("remote_backends",),
     "catalog-tests": ("catalog",),

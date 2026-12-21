@@ -32,6 +32,11 @@ from typing import Any
 
 import pytest
 
+# partstableHQ runs Hermes on Linux only. These tests assert routing into the macOS/Windows
+# lanes (tests-os, windows-install-update-e2e), which ci.yaml no longer runs (Jaime 2026-12-21).
+_LINUX_ONLY = pytest.mark.skip(reason="partstableHQ Linux-only: tests-os (macOS/Windows) lane removed")
+
+
 from hermes_platform.host.facts import native_arch
 from tests.ci import _gha_expr as gha
 from tests.ci import workflow_steps
@@ -230,17 +235,15 @@ _CONSUMERS: dict[str, tuple[tuple[str, ...], ...]] = {
     "e2e_upgrade": (
         ("tests", "e2e-upgrade-plan"),
         ("tests", "e2e-upgrade"),
-        ("tests-os", "install-update-e2e", "install-update"),
-    ),
-    "e2e": (("tests", "e2e"), ("tests-os", "e2e-windows")),
+    ),  # partstableHQ Linux-only: tests-os install-update (Windows) consumer removed
+    "e2e": (("tests", "e2e"),),  # tests-os e2e-windows consumer removed (Linux-only)
     "e2e_desktop_update": (("e2e-desktop-update", "update"),),
 }
 
 
 def _consumers_reached(run: dict, lane: str) -> dict[str, bool]:
     if lane == "desktop_updater":
-        return {"tests-os/os-tests[windows] keeps test_desktop_update_windows_*":
-                _windows_desktop_updater_tests_selected(run)}
+        return {}  # partstableHQ Linux-only: its only consumer was tests-os[windows], which is off
     reached = {}
     for path in _CONSUMERS[lane]:
         node = _reached(run, *path)
@@ -325,6 +328,7 @@ _R6_CASES = {
 }
 
 
+@_LINUX_ONLY
 @pytest.mark.parametrize("path,lanes", list(_R6_CASES.items()))
 def test_update_path_change_selects_every_suite_that_exercises_it(path, lanes):
     classified = _real_classifier([path])
@@ -348,6 +352,7 @@ _CI3_CASES = {
 }
 
 
+@_LINUX_ONLY
 @pytest.mark.parametrize("path,lanes", list(_CI3_CASES.items()))
 def test_update_path_change_reaches_the_suites_that_consume_it(path, lanes):
     test_update_path_change_selects_every_suite_that_exercises_it(path, lanes)
@@ -403,6 +408,7 @@ def _fixture_lanes_reached(fixture: str) -> dict[str, bool]:
     return reached
 
 
+@_LINUX_ONLY
 def test_marker_corpus_change_runs_every_language_that_reads_it():
     """The corpus is A7 rule 7's single source of truth for four readers. Classified by
     path alone it selected ``python`` only: cargo (marker_tests.rs), vitest
@@ -481,11 +487,10 @@ def test_native_windows_lane_selects_the_replay_and_its_controls():
 _REQUIRED_STEP_CASES = (
     ("e2e_desktop_update", ".github/workflows/e2e-desktop-update.yml", "update", "Run the update suite under xvfb"),
     ("e2e_upgrade", ".github/workflows/tests.yml", "e2e-upgrade", "Run upgrade e2e tests"),
-    ("e2e_upgrade", ".github/workflows/windows-install-update-e2e.yml", "install-update", "Run Windows install + update E2E"),
-    ("desktop_updater", ".github/workflows/tests-os.yml", "os-tests", "Run ${{ matrix.marker }} tests"),
     ("e2e", ".github/workflows/tests.yml", "e2e", "Run e2e tests"),
-    ("e2e", ".github/workflows/tests-os.yml", "e2e-windows", "Run Windows E2E suite"),
 )
+# partstableHQ Linux-only (2026-12-21): the tests-os (macOS/Windows) and Windows install-update
+# step cases were removed with those lanes; tests.yml / e2e-desktop-update keep their cases.
 
 
 def _mutated_yaml(monkeypatch, rel):
@@ -536,6 +541,7 @@ def test_selection_receipt_does_not_require_the_native_jobs_venv(tmp_path):
     assert workflow_steps.selected_files(step, ctx, tmp_path) == {rel}
 
 
+@_LINUX_ONLY
 @_NATIVE_WINDOWS_TOO
 def test_replay_uses_executed_gate_output(monkeypatch):
     path = "apps/desktop/electron/handoff-result.ts"
@@ -809,6 +815,7 @@ def _strict_env(run: dict, path: tuple[str, ...], rel: str, job: str, step_name:
     return gha.to_string(gha.render(step["env"]["HERMES_E2E_STRICT_ACCEPTANCE"], node["ctx"]))
 
 
+@_LINUX_ONLY
 @pytest.mark.parametrize("value", ["upd-txn", "1"])
 def test_strict_acceptance_dispatch_reaches_every_e2e_suite(value):
     """`gh workflow run ci.yaml -f strict_acceptance=upd-txn` (the batch's acceptance run)."""
@@ -819,6 +826,7 @@ def test_strict_acceptance_dispatch_reaches_every_e2e_suite(value):
         assert _strict_env(run, path, rel, job, step) == value, "/".join(path)
 
 
+@_LINUX_ONLY
 @pytest.mark.parametrize("event_name", ["pull_request", "push"])
 def test_pull_requests_and_main_pushes_never_run_e2e(event_name):
     """E2E suites run only on a release run or a manual dispatch, whatever the diff or labels select."""

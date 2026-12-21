@@ -163,7 +163,7 @@ jobs:
   tests-os:
     name: OS-specific tests
     needs: detect
-    if: needs.detect.outputs.python == 'true' || needs.detect.outputs.desktop_updater == 'true' || needs.detect.outputs.e2e == 'true' || needs.detect.outputs.e2e_upgrade == 'true'
+    if: false  # partstableHQ: Linux-only deployment; macOS/Windows lanes off (Jaime 2026-12-21)
     uses: ./.github/workflows/tests-os.yml
     with:
       commit: ${{ inputs.commit }}
