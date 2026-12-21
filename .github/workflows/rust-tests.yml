@@ -36,7 +36,7 @@ jobs:
     # cores. This lane also builds the crate from the start when Cargo.toml
     # changes.
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: apps/bootstrap-installer/src-tauri
