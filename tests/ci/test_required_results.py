@@ -65,6 +65,103 @@ def test_release_exclusion_policy():
     assert required_results.EXCLUDED_JOBS == {"e2e-desktop"}
 
 
+# partstableHQ fork, Linux-only CI (owner's order 2026-12-21, partstableHQ/hermes-agent#19):
+# tests-os.yml skips every macOS/Windows job there, so tests-os reports "skipped".
+_FORK = "partstableHQ/hermes-agent"
+# The needs of CI run 50907010299 (PR #20, head 01ba6f5b): detect selected python and
+# desktop_updater, tests-os skipped on the fork. ``tests`` is the one job each case sets.
+_RUN_50907010299_LANES = {
+    "bootstrap": "true", "e2e_upgrade": "false", "event_name": "pull_request", "python": "true",
+    "site": "true", "desktop_updater": "true", "e2e_desktop_update": "false", "frontend": "true",
+    "deps": "true", "uv_lock": "true", "docker_meta": "true", "e2e_desktop_core": "false",
+    "scan": "true", "rust": "true", "remote_backends": "true", "catalog": "true", "e2e": "false",
+    "python_prod": "true", "npm_lock": "true",
+}
+_RUN_50907010299_RESULTS = {
+    "tests-os": "skipped", "lint": "success", "js-tests": "success", "rust-tests": "success",
+    "remote-backends": "success", "catalog-tests": "success", "bootstrap-installer": "success",
+    "e2e-desktop": "skipped", "e2e-desktop-core": "skipped", "e2e-desktop-update": "skipped",
+    "docs-site": "success", "repo-guards": "success",
+}
+
+
+def _run_50907010299(**results):
+    needs = {"detect": {"result": "success", "outputs": dict(_RUN_50907010299_LANES)},
+             "tests": {"result": "success", "outputs": {}}}
+    needs.update({name: {"result": result, "outputs": {}}
+                  for name, result in {**_RUN_50907010299_RESULTS, **results}.items()})
+    return needs
+
+
+def test_fork_policy_is_tests_os_on_the_fork_only():
+    assert required_results.FORK_SKIPPED_JOBS == {_FORK: frozenset({"tests-os"})}
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_fork_run_50907010299_with_green_tests_passes(release):
+    verdict = evaluate_gate(_run_50907010299(), release=release, repository=_FORK)
+    if release:  # release mode keeps its own rule: only the deferred Desktop E2E may skip
+        assert verdict["failed"] == ["e2e-desktop-core", "e2e-desktop-update"]
+    else:
+        assert verdict == {"ok": True, "failed": [], "allowed_skips": [
+            "e2e-desktop", "e2e-desktop-core", "e2e-desktop-update", "tests-os"]}
+
+
+@pytest.mark.parametrize("repository", [None, "", "NousResearch/hermes-agent", "partstablehq/hermes-agent",
+                                        "partstableHQ/other", "someone/hermes-agent"])
+def test_skipped_selected_tests_os_still_fails_off_the_fork(repository):
+    verdict = evaluate_gate(_run_50907010299(), repository=repository)
+    assert verdict["ok"] is False and verdict["failed"] == ["tests-os"]
+
+
+@pytest.mark.parametrize("changed,failed", [
+    ({"tests": "failure"}, ["tests"]),
+    ({"tests": "cancelled"}, ["tests"]),
+    ({"tests": "skipped"}, ["tests"]),
+    ({"lint": "failure"}, ["lint"]),
+    ({"tests-os": "failure"}, ["tests-os"]),
+    ({"tests-os": "cancelled"}, ["tests-os"]),
+    ({"tests-os": "action_required"}, ["tests-os"]),
+    ({"remote-backends": "skipped"}, ["remote-backends"]),
+    ({"catalog-tests": "skipped"}, ["catalog-tests"]),
+    ({"tests": "failure", "lint": "failure"}, ["lint", "tests"]),
+])
+def test_fork_rule_leaves_every_other_result_strict(changed, failed):
+    needs = _run_50907010299(**{k: v for k, v in changed.items() if k != "tests"})
+    if "tests" in changed:
+        needs["tests"]["result"] = changed["tests"]
+    verdict = evaluate_gate(needs, repository=_FORK)
+    assert verdict["ok"] is False and verdict["failed"] == failed
+
+
+def test_fork_rule_does_not_excuse_a_missing_tests_os():
+    needs = _run_50907010299()
+    del needs["tests-os"]
+    assert evaluate_gate(needs, repository=_FORK)["failed"] == ["tests-os"]
+
+
+@pytest.mark.parametrize("job", ["tests", "e2e-desktop-update", "remote-backends", "catalog-tests"])
+def test_fork_rule_does_not_excuse_another_selected_skip(job):
+    lanes = {"tests": "python", "e2e-desktop-update": "e2e_desktop_update",
+             "remote-backends": "remote_backends", "catalog-tests": "catalog"}
+    needs = {"detect": {"result": "success", "outputs": {lanes[job]: "true"}},
+             "tests-os": {"result": "skipped"}, job: {"result": "skipped"}}
+    assert evaluate_gate(needs, repository=_FORK)["failed"] == [job]
+
+
+@pytest.mark.parametrize("repository,code", [(_FORK, 0), ("NousResearch/hermes-agent", 1), (None, 1)])
+def test_cli_reads_the_repository_from_github_repository(tmp_path, repository, code):
+    env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_REPOSITORY", "GITHUB_OUTPUT")}
+    if repository is not None:
+        env["GITHUB_REPOSITORY"] = repository
+    child = subprocess.run(
+        [sys.executable, str(SCRIPT)], input=json.dumps(_run_50907010299()),
+        capture_output=True, text=True, timeout=30, env=env, check=False,
+    )
+    assert child.returncode == code, child.stdout + child.stderr
+    assert ("::error::1 job(s) failed: tests-os" in child.stdout) is (code == 1)
+
+
 @pytest.mark.parametrize("needs", [{}, None])
 @pytest.mark.parametrize("release", [False, True])
 def test_empty_needs_fails_closed(needs, release):

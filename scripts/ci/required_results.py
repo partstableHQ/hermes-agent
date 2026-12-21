@@ -7,7 +7,8 @@ Input: the JSON ``toJSON(needs)`` of the all-checks-pass job on stdin.
 Failures always fail the gate. A skipped or missing update/E2E consumer also
 fails whenever ``detect.outputs`` selects its lane. Other skips additionally
 fail in release mode unless the job is in :data:`EXCLUDED_JOBS` (the deferred
-Desktop E2E). The PR-only checks are steps of ``repo-guards``, a job that runs
+Desktop E2E). On the partstableHQ fork only, a skipped ``tests-os`` passes
+(:data:`FORK_SKIPPED_JOBS`). The PR-only checks are steps of ``repo-guards``, a job that runs
 on every event, so none of them reaches the gate as a skip. The OSV scan is
 advisory in its findings only — its execution is required.
 
@@ -47,6 +48,16 @@ EXCLUDED_JOBS = frozenset(DEFERRED_JOBS)
 
 NEEDS_JSON_OUTPUT = "needs-json"
 
+# partstableHQ fork only (owner's order of 2026-12-21: Linux-only CI on the fork, see
+# partstableHQ/hermes-agent#19). tests-os.yml skips its macOS/Windows jobs when
+# github.repository is the fork, so the whole tests-os job reports ``skipped`` even when
+# detect selects its lane. On that repository, and for that job only, ``skipped`` passes.
+# A tests-os that ran and failed or was cancelled, or that is missing, still fails. Every
+# other job and every other repository (upstream included) keep the rules below unchanged.
+FORK_SKIPPED_JOBS: dict[str, frozenset[str]] = {
+    "partstableHQ/hermes-agent": frozenset({"tests-os"}),
+}
+
 # Reusable-workflow parents of the update/E2E consumers, and of the real
 # remote-backend and catalog lanes. The actual detect outputs already arrive in
 # toJSON(needs); a selected consumer cannot skip merely because this is a PR
@@ -63,8 +74,12 @@ _UPDATE_CONSUMER_LANES = {
 def evaluate_gate(
     needs: dict[str, dict[str, Any]] | None,
     release: bool = False,
+    repository: str | None = None,
 ) -> dict[str, Any]:
     """Verdict for a ``needs`` context; see the module docstring.
+
+    ``repository`` (``owner/name``, from ``GITHUB_REPOSITORY`` in :func:`main`) selects
+    :data:`FORK_SKIPPED_JOBS`; ``None`` or any other repository applies no fork rule.
 
     Returns ``ok``, plus sorted ``failed`` (every non-success, non-allowed
     entry) and ``allowed_skips``.
@@ -72,6 +87,7 @@ def evaluate_gate(
     failed: list[str] = []
     allowed_skips: list[str] = []
     entries = needs or {}
+    fork_skips = FORK_SKIPPED_JOBS.get(repository or "", frozenset())
     lanes = (entries.get("detect") or {}).get("outputs") or {}
     required = {job for job, keys in _UPDATE_CONSUMER_LANES.items()
                 if any(lanes.get(key) in ("true", True) for key in keys)}
@@ -81,6 +97,9 @@ def evaluate_gate(
     for name, info in entries.items():
         result = (info or {}).get("result")
         if result == "success":
+            continue
+        if result == "skipped" and name in fork_skips:
+            allowed_skips.append(name)
             continue
         if result == "skipped" and name not in required and (not release or name in EXCLUDED_JOBS):
             allowed_skips.append(name)
@@ -230,7 +249,7 @@ def main(argv: list[str] | None = None, fetch: Callable[[str], Any] = _github_ge
         parser.error("--allow-superseded never applies to release runs")
 
     needs = json.load(sys.stdin)
-    verdict = evaluate_gate(needs, release=args.release)
+    verdict = evaluate_gate(needs, release=args.release, repository=os.environ.get("GITHUB_REPOSITORY"))
     compact = compact_results(needs)
 
     output_file = os.environ.get("GITHUB_OUTPUT")
