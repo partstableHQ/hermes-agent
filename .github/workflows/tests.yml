@@ -47,14 +47,18 @@ jobs:
     # requesting it queued forever, so t_fb3e324e retargeted this job to
     # ubuntu-latest — 4 vCPU. Worker count below now follows the real
     # runner instead of the old pool's size.)
-    name: Run tests (${{ matrix.slice }}/3)
+    name: Run tests (${{ matrix.slice }}/6)
     runs-on: ubuntu-latest
     # partstableHQ fork: slower private-repo runners; same tests, longer wall-clock limit.
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        slice: [1, 2, 3]
+        # partstableHQ fork: six slices of two workers each (was three). A 3-slice
+        # round took ~86 min per slice on 4-vCPU runners; the slice count is only this
+        # matrix and HERMES_TEST_SLICE below (run_tests_parallel.py takes any I/N), and
+        # the required gate reads the whole job's result, not per-slice check names.
+        slice: [1, 2, 3, 4, 5, 6]
     steps:
       - name: Checkout code
         uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
@@ -143,7 +147,7 @@ jobs:
         # set is identical to the list the removed matrix job used to pass in.
         run: just test-all
         env:
-          HERMES_TEST_SLICE: ${{ matrix.slice }}/3
+          HERMES_TEST_SLICE: ${{ matrix.slice }}/6
           HERMES_TEST_FORKSERVER: "1"
           # partstableHQ fork: two workers on this 4-vCPU runner, not cpu_count().
           # Upstream runs one worker per core on 32-core Blacksmith machines, where
