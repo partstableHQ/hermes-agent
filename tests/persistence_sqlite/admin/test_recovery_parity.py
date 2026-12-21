@@ -3,7 +3,10 @@ into its own output, and the reports and the recovered databases are compared.""
 
 from __future__ import annotations
 
+import datetime
+import re
 import sqlite3
+import uuid
 from contextlib import closing
 from pathlib import Path
 
@@ -19,6 +22,40 @@ from tests.hermes_cli.test_session_recovery import (
 from tests.hermes_cli.test_session_recovery_lost_and_found import _make_schema_unreadable_source
 
 _FREE_SPACE = ("work_dir_free_bytes", "output_dir_free_bytes")
+
+# A lost-and-found salvage builds a brand-new store, so each output mints its own identity in state_meta
+# (persistence/sqlite/_schema.py and _holder.py._ensure_db_file_generation). Only these three keys may differ.
+_FRESH_STORE_IDENTITY = ("db_file_generation", "store_created_at_utc", "store_instance_id")
+
+
+def _assert_fresh_store_identity(key: str, value) -> None:
+    """``value`` is well-formed for ``key`` in the format the product writes it."""
+    assert isinstance(value, str) and value, (key, value)
+    if key == "db_file_generation":  # uuid.uuid4().hex
+        assert re.fullmatch(r"[0-9a-f]{32}", value), value
+        assert uuid.UUID(hex=value).version == 4
+    elif key == "store_instance_id":  # str(uuid.uuid4())
+        assert str(uuid.UUID(value)) == value and uuid.UUID(value).version == 4
+    else:  # datetime.datetime.now(datetime.UTC).isoformat()
+        created = datetime.datetime.fromisoformat(value)
+        assert created.utcoffset() == datetime.timedelta(0), value
+        assert created <= datetime.datetime.now(datetime.UTC)
+
+
+def _without_fresh_store_identity(database: dict) -> dict:
+    """``database`` with the three fresh-store identity values in state_meta checked and replaced by placeholders."""
+    rows = dict(database["rows"])
+    meta = []
+    seen = set()
+    for key, value in rows["state_meta"]:
+        if key in _FRESH_STORE_IDENTITY:
+            _assert_fresh_store_identity(key, value)
+            seen.add(key)
+            value = f"<{key}>"
+        meta.append((key, value))
+    assert seen == set(_FRESH_STORE_IDENTITY), seen
+    rows["state_meta"] = meta
+    return {**database, "rows": rows}
 
 
 def _normalized(report, output: Path):
@@ -45,15 +82,21 @@ def _source_state(source: Path) -> tuple:
     return tuple((p.name, _sha256(p), p.stat().st_mtime_ns) for p in sorted(source.parent.glob(source.name + "*")))
 
 
-def _assert_same_recovery(tmp_path: Path, source: Path, **kwargs) -> dict:
-    """Recover ``source`` through both paths; return the admin report after asserting it matches."""
+def _assert_same_recovery(tmp_path: Path, source: Path, *, fresh_store: bool = False, **kwargs) -> dict:
+    """Recover ``source`` through both paths; return the admin report after asserting it matches.
+
+    ``fresh_store``: the output is a new store, so its state_meta identity (``_FRESH_STORE_IDENTITY``) is checked
+    for form on each side and then compared as placeholders; every other row is still compared exactly."""
     before = _source_state(source)
     legacy_out, admin_out = tmp_path / "out" / "legacy.db", tmp_path / "out" / "admin.db"
     legacy_out.parent.mkdir(exist_ok=True)
     legacy = recover_session_database(source, legacy_out, **kwargs)
     admin = SQLiteStoreAdmin.recover_transcripts(source, admin_out, **kwargs)
     assert _normalized(admin, admin_out) == _normalized(legacy, legacy_out)
-    assert _database(admin_out) == _database(legacy_out)
+    admin_db, legacy_db = _database(admin_out), _database(legacy_out)
+    if fresh_store:
+        admin_db, legacy_db = _without_fresh_store_identity(admin_db), _without_fresh_store_identity(legacy_db)
+    assert admin_db == legacy_db
     assert _source_state(source) == before
     return admin
 
@@ -136,7 +179,7 @@ def test_schema_unreadable_source_without_a_salvage_shell_refuses_the_same(tmp_p
 def test_lost_and_found_salvage_matches(tmp_path):
     source = tmp_path / "state.db"
     _make_schema_unreadable_source(source)
-    report = _assert_same_recovery(tmp_path, source, allow_partial=True)
+    report = _assert_same_recovery(tmp_path, source, fresh_store=True, allow_partial=True)
     assert report["mode"] == "lost_and_found_salvage"
 
 
