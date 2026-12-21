@@ -225,6 +225,12 @@ def test_unreadable_schema_without_cli_names_the_sqlite3_requirement(
     import hermes_cli.session_lost_and_found as laf
 
     monkeypatch.setattr(laf, "find_sqlite3_cli", lambda: None)
+    # find_sqlite3_cli_refusal() reads a process-global seeded by the REAL host probe at
+    # import time (HAVE_SQLITE3_CLI above), so without pinning it this test inherits whatever
+    # the host's sqlite3 recorded — e.g. wal_reset_vulnerable on runners whose CLI carries the
+    # WAL-reset bug — and takes a different refusal branch. Pin "missing" so this test is
+    # exactly the no-CLI refusal on every host.
+    monkeypatch.setattr(laf, "find_sqlite3_cli_refusal", lambda: {"reason": "missing"})
     with pytest.raises(SessionRecoverySourceError) as excinfo:
         recover_session_database(
             source,
@@ -236,6 +242,44 @@ def test_unreadable_schema_without_cli_names_the_sqlite3_requirement(
     assert "sessions" in message and "messages" in message
     assert "sqlite3" in message
     assert ".recover" in message
+    assert not output.exists()
+
+
+def test_unreadable_schema_wal_reset_vulnerable_cli_refusal_says_what_to_install(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A .recover-capable but WAL-reset-vulnerable CLI must be refused, with the fixed-version requirement named."""
+    source = tmp_path / "schemaless.db"
+    output = tmp_path / "schemaless-recovered.db"
+    _make_schema_unreadable_source(source)
+
+    import hermes_cli.session_lost_and_found as laf
+
+    monkeypatch.setattr(laf, "find_sqlite3_cli", lambda: None)
+    monkeypatch.setattr(
+        laf,
+        "find_sqlite3_cli_refusal",
+        lambda: {
+            "reason": "wal_reset_vulnerable",
+            "binary": "/usr/bin/sqlite3",
+            "version": "3.45.1",
+            "detail": "reports version 3.45.1, which has the WAL-reset opener bug "
+            "(fixed in 3.51.3+ / backports 3.50.7 / 3.44.6). Install a fixed sqlite3 CLI",
+        },
+    )
+    with pytest.raises(SessionRecoverySourceError) as excinfo:
+        recover_session_database(
+            source,
+            output,
+            work_dir=tmp_path,
+            allow_partial=True,
+        )
+    message = str(excinfo.value)
+    assert "sessions" in message and "messages" in message
+    assert "sqlite3" in message
+    assert "not safe to use" in message
+    assert "Install a fixed sqlite3 CLI" in message
     assert not output.exists()
 
 
