@@ -229,7 +229,8 @@ def _record_worker_exit(pid: int, raw_status: int) -> None:
 def _classify_worker_exit(pid: int) -> tuple[str, Optional[int]]:
     """``(kind, code)`` for a reaped worker PID: ``clean_exit`` (rc 0 while
     still ``running`` = protocol violation), ``rate_limited``
-    (``KANBAN_RATE_LIMIT_EXIT_CODE``, never counts as a failure),
+    (``KANBAN_RATE_LIMIT_EXIT_CODE`` — a provider refusal, booked as a
+    ``crashed`` failure since the 2026-12-20 CEO reset),
     ``nonzero_exit``, ``signaled`` (``code`` is the signal), ``unknown`` (pid
     not in the reap registry; ``code`` None)."""
     entry = _recent_worker_exits.get(int(pid))
@@ -993,54 +994,6 @@ _PROTOCOL_VIOLATION_ERROR = (
 )
 
 
-# Rich panel/rule chrome around the rendered response, and the CLI's own preamble lines.
-_LOG_CHROME = re.compile(r"[─━═╭╮╰╯│┃┌┐└┘]+|☤\s*Hermes")
-
-
-def _exit_summary_marker() -> str:
-    """The CLI exit-summary header (``cli_session_mixin.show_exit_summary``), in the active language."""
-    from agent.i18n import t
-    return t("cli.session.exit_resume_hint")
-
-
-def _log_noise_prefixes() -> tuple[str, ...]:
-    from agent.i18n import t
-    return ("session_id:", "Query:", t("cli.chat.initializing_agent"))
-
-
-def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
-    """Best-effort read of a dead worker's last printed text, for the board diagnostic.
-
-    A ``chat -q`` worker's stdout/stderr are redirected to its per-task log
-    (``_default_spawn``), so when it exits without a terminal board call the
-    reason is usually sitting there: the model's own explanation of why it could
-    not comply (#88603), or the rendered provider error (#46593). The reap used to
-    discard it in favour of a canned message on every retry. Trims the CLI exit
-    summary, rule lines and the ``session_id:`` trailer; returns "" (never raises)
-    on a missing/empty log.
-
-    ``board`` must come from the dispatching tick: ambient current-board resolution
-    is wrong for every board but the one the dispatcher thread happens to call
-    "current", so the log would silently not be found.
-    """
-    try:
-        raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
-    except Exception:
-        return ""
-    if not raw:
-        return ""
-    raw = _EXIT_TRAILER_RE.sub("", raw)
-    cut = raw.rfind(_exit_summary_marker())
-    if cut != -1:
-        raw = raw[:cut]
-    lines = []
-    for ln in raw.splitlines():
-        ln = _LOG_CHROME.sub("", ln).strip()
-        if ln and not ln.startswith(_log_noise_prefixes()):
-            lines.append(ln)
-    return " ".join(lines)[-400:]
-
-
 @dataclass
 class _DeadWorker:
     """How ``detect_crashed_workers`` should book one dead worker."""
@@ -1052,14 +1005,21 @@ class _DeadWorker:
     event_payload: dict
     protocol_violation: bool = False
     rate_limited: bool = False
+    """Rollback-tolerant: nothing sets this since the 2026-12-20
+    refusal-as-failure flip (refusals book as ``crashed``); kept wired so the
+    documented undo (neutral requeue) needs no code changes. The downstream
+    plumbing it feeds — ``sweep.rate_limited``/``_last_rate_limited``/
+    ``DispatchResult.rate_limited``, the suppression counter and the ops JSON
+    ``rate_limited`` field — stays shape-stable, permanently empty."""
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
 
     @property
     def run_outcome(self) -> str:
-        # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
+        # Rollback-tolerant (see ``rate_limited``): the ``rate_limited`` branch
+        # is dead since the 2026-12-20 refusal-as-failure flip — refusals
+        # record as ``crashed``.
         return "rate_limited" if self.rate_limited else "crashed"
 
 
@@ -1333,16 +1293,19 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     Restores the source phase immediately (no waiting for the claim TTL), for
     tasks claimed by *this host* only — other hosts' PIDs are meaningless.
     Clean exit while ``running`` is a protocol violation with a bounded
-    violation-only retry budget; ``KANBAN_RATE_LIMIT_EXIT_CODE`` is a quota
-    wall, released WITHOUT counting a failure and surfaced via the
-    ``_last_rate_limited`` attribute (the return stays crashed-only).
+    violation-only retry budget; ``KANBAN_RATE_LIMIT_EXIT_CODE`` is a provider
+    refusal booked as a ``crashed`` failure (CEO reset 2026-12-20). The
+    ``_last_rate_limited`` attribute is rollback-tolerant plumbing — empty
+    since nothing sets ``_DeadWorker.rate_limited`` (the return stays
+    crashed-only).
     """
     sweep = _reclaim_dead_workers(conn, board=board)
     # Outside the main txn: account each crash and maybe trip the breaker.
     auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
     # Side-channel attributes keep the public ``list[str]`` return stable;
-    # ``dispatch_once`` reads them to populate ``DispatchResult``. Rate-limited
-    # requeues did NOT count a failure and are NOT crashes.
+    # ``dispatch_once`` reads them to populate ``DispatchResult``.
+    # ``_last_rate_limited`` is rollback-tolerant plumbing (empty since the
+    # 2026-12-20 refusal-as-failure flip; the documented undo restores it).
     detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
     detect_crashed_workers._last_rate_limited = sweep.rate_limited  # type: ignore[attr-defined]
     # Fired only now, after the reclaim txn AND breaker accounting have
@@ -2078,84 +2041,6 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
-# CEO reset 2026-12-20: fleet-safeguard seat/zai caps enforced AT SPAWN TIME by
-# the dispatcher itself. Previously they applied only via the external poller's
-# hold tick (~5 min cadence), leaving a minutes-wide window in which the
-# dispatcher could spawn past the caps. Config: FLEET_SAFEGUARD_CONFIG
-# (default /opt/winston-feedback-poller/fleet-safeguard.json). A cap of 0 or an
-# unreadable config disables that specific check — fail-open, so a missing or
-# zeroed config can never deadlock dispatch.
-# Undo: restore kanban_db_dispatch.py.bak-20261220-presafeguard
-_SAFEGUARD_CONFIG_PATH = os.environ.get(
-    "FLEET_SAFEGUARD_CONFIG", "/opt/winston-feedback-poller/fleet-safeguard.json"
-)
-
-
-class _SafeguardSpawnGate:
-    """Spawn-time enforcement of the fleet-safeguard seat + zai caps.
-
-    Counts running tasks by class (checker profile vs others; zai-effective vs
-    others) from the same per-assignee running map the per-profile cap uses, so
-    spawns consumed earlier in the same tick count exactly like its own.
-    """
-
-    def __init__(self, cfg: dict, per_profile_running: dict[str, int]):
-        self.zai_cap = int(cfg.get("zai_concurrency_cap") or 0)
-        self.nonchecker_cap = int(cfg.get("seat_cap_non_checker") or 0)
-        self.checker_cap = int(cfg.get("seat_checker_reserved") or 0)
-        self.qc_profile = (cfg.get("qc_profile") or "").strip()
-        self.per_profile_running = per_profile_running
-        self._zai_cache: dict[str, bool] = {}
-
-    @classmethod
-    def load(cls, per_profile_running: dict[str, int]) -> Optional["_SafeguardSpawnGate"]:
-        try:
-            with open(_SAFEGUARD_CONFIG_PATH) as fh:
-                cfg = json.load(fh)
-        except Exception as exc:
-            print(
-                f"kanban dispatcher: fleet-safeguard config unreadable ({exc}); "
-                "spawn-time seat/zai caps disabled this tick",
-                file=sys.stderr,
-            )
-            return None
-        return cls(cfg, per_profile_running)
-
-    def _is_zai(self, profile: str) -> bool:
-        """Conservative: unknown/missing/auto providers COUNT toward the zai cap
-        so an unlisted profile can never bypass it; only an explicit non-zai
-        provider opts out. Cached per gate instance (one per dispatch tick)."""
-        cached = self._zai_cache.get(profile)
-        if cached is None:
-            provider = ""
-            try:
-                with open(f"/root/.hermes/profiles/{profile}/config.yaml") as fh:
-                    for line in fh:
-                        if line.strip().startswith("provider:"):
-                            provider = line.split(":", 1)[1].strip()
-                            break
-            except OSError:
-                pass
-            cached = provider not in ("anthropic", "openai", "google", "solstice", "nous")
-            self._zai_cache[profile] = cached
-        return cached
-
-    def evaluate(self, assignee: str) -> Optional[str]:
-        """Return a hold reason when ``assignee`` would exceed a cap, else None."""
-        running = self.per_profile_running
-        checker_running = running.get(self.qc_profile, 0) if self.qc_profile else 0
-        nonchecker_running = sum(v for k, v in running.items() if k != self.qc_profile)
-        zai_running = sum(v for k, v in running.items() if self._is_zai(k))
-        if self.qc_profile and assignee == self.qc_profile:
-            if self.checker_cap and checker_running >= self.checker_cap:
-                return f"seat_checker_reserved at cap ({checker_running}/{self.checker_cap})"
-        elif self.nonchecker_cap and nonchecker_running >= self.nonchecker_cap:
-            return f"seat_cap_non_checker at cap ({nonchecker_running}/{self.nonchecker_cap})"
-        if self.zai_cap and self._is_zai(assignee) and zai_running >= self.zai_cap:
-            return f"zai_concurrency_cap at cap ({zai_running}/{self.zai_cap})"
-        return None
-
-
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2170,7 +2055,7 @@ def _dispatch_lane_task(
     spawn_fn,
     per_profile_cap: Optional[int],
     per_profile_running: dict[str, int],
-    safeguard_gate: Optional["_SafeguardSpawnGate"] = None,
+    safeguard_gate: Optional[_SafeguardSpawnGate] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -2207,11 +2092,8 @@ def _dispatch_lane_task(
             return False
     # Fleet-safeguard seat/zai caps at spawn time (CEO reset 2026-12-20): same
     # running map the per-profile cap uses, so earlier spawns this tick count.
-    if safeguard_gate is not None:
-        reason = safeguard_gate.evaluate(assignee)
-        if reason is not None:
-            result.skipped_safeguard_capped.append((task_id, assignee, reason))
-            return False
+    if _safeguard_hold_reason(safeguard_gate, result, task_id, assignee):
+        return False
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
@@ -2228,9 +2110,12 @@ def _dispatch_lane_task(
         return False
 
     def _count_spawn(name: str) -> None:
-        # Later rows in this tick respect the per-profile cap; subsequent
-        # ticks re-query from the DB.
-        if per_profile_cap is not None and name:
+        # Later rows in this tick respect the per-profile cap AND the
+        # fleet-safeguard seat/zai caps; subsequent ticks re-query from the
+        # DB. Unconditional (not gated on per_profile_cap): the safeguard
+        # gate counts this same map, so same-tick spawns must advance it even
+        # when kanban.max_in_progress_per_profile is unset (QC B3).
+        if name:
             per_profile_running[name] = per_profile_running.get(name, 0) + 1
 
     if dry_run:
@@ -2523,14 +2408,17 @@ def _dispatch_once_locked(
         and max_in_progress_per_profile > 0
     ) else None
     per_profile_running: dict[str, int] = {}
+    # Populated UNCONDITIONALLY — not only when per_profile_cap is set. The
+    # fleet-safeguard gate below consumes this map, so gating the query on
+    # kanban.max_in_progress_per_profile silently zeroed every seat/zai count
+    # on homes that never set that unrelated key (QC B3, PR #16 round 1).
+    for prow in conn.execute(
+        "SELECT assignee, COUNT(*) AS n FROM tasks "
+        "WHERE status = 'running' AND assignee IS NOT NULL "
+        "GROUP BY assignee"
+    ):
+        per_profile_running[prow["assignee"]] = int(prow["n"])
     _safeguard_spawn_gate = _SafeguardSpawnGate.load(per_profile_running)
-    if per_profile_cap is not None:
-        for prow in conn.execute(
-            "SELECT assignee, COUNT(*) AS n FROM tasks "
-            "WHERE status = 'running' AND assignee IS NOT NULL "
-            "GROUP BY assignee"
-        ):
-            per_profile_running[prow["assignee"]] = int(prow["n"])
     # Review-lane reservation: the ready loop runs first and would otherwise
     # consume the ENTIRE shared budget, starving reviews under a sustained ready
     # backlog. When spawnable review work exists and there is any budget, hold
@@ -3087,3 +2975,12 @@ def run_daemon(
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_workspace as _kbw
+from hermes_cli.kanban_db_dispatch_safeguard import (
+    _SafeguardSpawnGate,
+    _safeguard_hold_reason,
+)
+from hermes_cli.kanban_db_dispatch_worker_output import (
+    _exit_summary_marker,
+    _log_noise_prefixes,
+    _worker_final_output,
+)
