@@ -110,6 +110,22 @@ jobs:
           restore-keys: |
             test-durations-
 
+      - name: Install a WAL-reset-safe sqlite3 CLI
+        # partstableHQ fork: the ubuntu-24.04 runner's distro sqlite3 (3.45.1) still
+        # carries the WAL-reset opener bug, so find_sqlite3_cli() refuses it at import
+        # time in tests/hermes_cli/test_session_recovery_lost_and_found.py and that
+        # leftover refusal state ({"reason": "wal_reset_vulnerable"}) leaks into the
+        # stubbed-CLI error-path tests, which then assert against the wrong message
+        # (upstream's runner pool does not hit this). A fixed official CLI (3.51.3+)
+        # makes the real import-time probe succeed: the refusal dict stays empty, the
+        # stubbed tests see the guidance branch they expect, and the four real
+        # .recover salvage tests un-skip and run. Same tests, none skipped.
+        run: |
+          curl -fsSL -o /tmp/sqlite-tools.zip https://www.sqlite.org/2026/sqlite-tools-linux-x64-3510300.zip
+          unzip -o /tmp/sqlite-tools.zip -d /tmp/sqlite-tools
+          echo "/tmp/sqlite-tools" >> "$GITHUB_PATH"
+          /tmp/sqlite-tools/sqlite3 --version
+
       - name: Run tests
         # Per-file isolation via scripts/run_tests.sh: each test file runs
         # in its own freshly-spawned `python -m pytest <file>` subprocess
@@ -122,8 +138,14 @@ jobs:
         env:
           HERMES_TEST_SLICE: ${{ matrix.slice }}/3
           HERMES_TEST_FORKSERVER: "1"
-          # No override: this job now runs on ubuntu-latest (4 vCPU), not the
-          # retired blacksmith-32vcpu runner the old literal "32" assumed.
+          # partstableHQ fork: two workers on this 4-vCPU runner, not cpu_count().
+          # Upstream runs one worker per core on 32-core Blacksmith machines, where
+          # each test subprocess effectively owns a CPU. Here four workers fully pack
+          # the box, and the CPU-starvation shows up as flakes in the wall-clock-budget
+          # tests (the linear-time scan assertions in tests/approval/test_approval_windows.py
+          # measured 2.7s against a 2s budget; a gateway debounce mock missed its
+          # await window). Two workers leave real headroom; the shard timeout is 180m.
+          HERMES_TEST_WORKERS: 2
           # run_tests_parallel.py defaults HERMES_TEST_WORKERS to
           # os.cpu_count() when unset, which matches the real runner and
           # stops it from spawning 8x more pytest-per-file subprocesses than
