@@ -208,7 +208,26 @@ jobs:
       # parent (current main), so an improvement that lands on main is locked in at once.
       - name: Ratchet the PR against the base branch tip
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && inputs.event_name == 'pull_request' }}
-        run: just check --only health --base HEAD^1
+        # partstableHQ fork rule (Jaime, 2026-12-21): an upstream-sync PR (head branch sync/upstream-*)
+        # is ratcheted against the upstream release tag it merges, so only the fork's own changes are
+        # measured; upstream code keeps upstream's caps. The tag commit must be an exact
+        # NousResearch/hermes-agent tag, or the step fails. Every other PR keeps base HEAD^1.
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          BASE=HEAD^1
+          if [[ "$HEAD_REF" == sync/upstream-* ]]; then
+            SYNC=$(git rev-list --merges --first-parent HEAD^1..HEAD^2 | tail -1)
+            [ -n "$SYNC" ] || { echo "::error::sync PR has no upstream merge commit"; exit 1; }
+            TAG_SHA=$(git rev-parse "$SYNC^2")
+            if git ls-remote --tags https://github.com/NousResearch/hermes-agent.git | grep -q "^$TAG_SHA"; then
+              BASE=$TAG_SHA
+              echo "upstream sync: ratchet against upstream tag commit $TAG_SHA"
+            else
+              echo "::error::$TAG_SHA is not an upstream NousResearch/hermes-agent tag"; exit 1
+            fi
+          fi
+          just check --only health --base "$BASE"
 
       # ── Advisory ruff + ty diff (pull requests, python lane) ──────────────────────────────
 
