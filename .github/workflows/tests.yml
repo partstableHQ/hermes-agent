@@ -49,7 +49,8 @@ jobs:
     # runner instead of the old pool's size.)
     name: Run tests (${{ matrix.slice }}/3)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # partstableHQ fork: slower private-repo runners; same tests, longer wall-clock limit.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:

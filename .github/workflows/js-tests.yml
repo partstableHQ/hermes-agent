@@ -20,7 +20,9 @@ jobs:
     # One larger runner installs one time. vitest, tsc and eslint each size
     # their own worker pool from the core count.
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # partstableHQ fork: private-repo GitHub runners are ~2x slower than upstream's Blacksmith pool;
+    # every test still runs, only the wall-clock limit is longer.
+    timeout-minutes: 90
     steps:
       - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
