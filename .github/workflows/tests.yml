@@ -120,8 +120,15 @@ jobs:
         # makes the real import-time probe succeed: the refusal dict stays empty, the
         # stubbed tests see the guidance branch they expect, and the four real
         # .recover salvage tests un-skip and run. Same tests, none skipped.
+        #
+        # Pinned: SQLite 3.51.3 sqlite-tools-linux-x64-3510300.zip from
+        # https://www.sqlite.org/2026/ (official sqlite.org download). The sha256 is of
+        # that exact zip; a mismatch fails this step before anything is unzipped.
         run: |
-          curl -fsSL -o /tmp/sqlite-tools.zip https://www.sqlite.org/2026/sqlite-tools-linux-x64-3510300.zip
+          set -euo pipefail
+          SQLITE_TOOLS_SHA256=e5c251ad23b2d475291bb7989e66f88d3f182f660e5a502b9d8a6d39ae000cda
+          curl -fsSL --retry 3 --retry-delay 5 -o /tmp/sqlite-tools.zip https://www.sqlite.org/2026/sqlite-tools-linux-x64-3510300.zip
+          echo "${SQLITE_TOOLS_SHA256}  /tmp/sqlite-tools.zip" | sha256sum -c -
           unzip -o /tmp/sqlite-tools.zip -d /tmp/sqlite-tools
           echo "/tmp/sqlite-tools" >> "$GITHUB_PATH"
           /tmp/sqlite-tools/sqlite3 --version
