@@ -31,10 +31,11 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_capacity_hold as kch
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 
-HOLD_BACKDATE_S = kbd.CAPACITY_HOLD_STALE_SECONDS + 60
+HOLD_BACKDATE_S = kch.CAPACITY_HOLD_STALE_SECONDS + 60
 
 
 @pytest.fixture
@@ -79,7 +80,7 @@ def _write_fallback(
     if backdate_s is not None:
         stamp = time.time() - backdate_s
         os.utime(path, (stamp, stamp))
-    monkeypatch.setattr(kbd, "CAPACITY_FALLBACK_FILE", path)
+    monkeypatch.setattr(kch, "CAPACITY_FALLBACK_FILE", path)
     return path
 
 
@@ -181,7 +182,7 @@ def test_missing_files_behave_as_not_held(
     hold file with a fresh ok sensor -> not held too."""
     # No hold file, no fallback at all.
     monkeypatch.setattr(
-        kbd, "CAPACITY_FALLBACK_FILE", tmp_path / "does-not-exist.json")
+        kch, "CAPACITY_FALLBACK_FILE", tmp_path / "does-not-exist.json")
     with kbc.connect() as conn:
         low, high = _make_pair(conn)
         with caplog.at_level(logging.WARNING):
@@ -245,7 +246,7 @@ def test_one_hold_log_line_per_tick_not_per_task(
     infos = [r for r in caplog.records
              if r.levelno == logging.INFO and "capacity hold ACTIVE" in r.getMessage()]
     assert len(infos) == 1, [r.getMessage() for r in infos]
-    assert f"priority >= {kbd.CAPACITY_HOLD_MIN_PRIORITY}" in infos[0].getMessage()
+    assert f"priority >= {kch.CAPACITY_HOLD_MIN_PRIORITY}" in infos[0].getMessage()
 
 
 def test_review_lane_is_gated_too(kanban_home, all_assignees_spawnable):
