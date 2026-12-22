@@ -194,11 +194,19 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
         order = [r['text'] for r in peer.requests if r['model'] == 'original' and r['text'] in FOLLOWERS]
         assert order == list(FOLLOWERS), order
         assert executed(compacting['text'][:12]) == before['compacting_requests'], 'compacted turn replayed'
+        # The compacted middle is whatever the one summary request was given. Which pressure turn
+        # crosses threshold_tokens depends on the system prompt's size (paths, kernel, date), so it is
+        # read from the summary request, not assumed to be PRESSURE_1.
+        summarized = [str(m.get('content', '')) for m in json.loads(
+            next(r['wire'] for r in peer.requests if r['model'] == 'summary'))]
+        compacted = {t.split(' ', 1)[0] + ' ' for t in summarized if t.startswith(('PRESSURE_', 'ACK_PRESSURE_'))}
+        assert compacted, summarized
         for name in FOLLOWERS:
             wire = next(r['wire'] for r in peer.requests if r['text'] == name)
             # protect_first_n keeps PRESSURE_0 verbatim; the compacted middle is only inside the summary.
             turns = [str(m.get('content', '')) for m in json.loads(wire)]
-            assert 'SUMMARY_RETAINED_FACTS' in wire and not any(t.startswith('PRESSURE_1 ') for t in turns), name
+            assert 'SUMMARY_RETAINED_FACTS' in wire and any(t.startswith('PRESSURE_0 ') for t in turns), name
+            assert not any(t.startswith(marker) for t in turns for marker in compacted), (name, compacted)
         settled = admissions()
         assert {r['target_session_id'] for r in settled} == {sid}
         assert [r['request_id'] for r in settled][-3:] == list(FOLLOWERS)
