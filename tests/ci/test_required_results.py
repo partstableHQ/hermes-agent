@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "required_results.py"
@@ -64,6 +65,103 @@ def test_release_exclusion_policy():
     assert required_results.EXCLUDED_JOBS == {"e2e-desktop"}
 
 
+# partstableHQ fork, Linux-only CI (owner's order 2026-12-21, partstableHQ/hermes-agent#19):
+# tests-os.yml skips every macOS/Windows job there, so tests-os reports "skipped".
+_FORK = "partstableHQ/hermes-agent"
+# The needs of CI run 50907010299 (PR #20, head 01ba6f5b): detect selected python and
+# desktop_updater, tests-os skipped on the fork. ``tests`` is the one job each case sets.
+_RUN_50907010299_LANES = {
+    "bootstrap": "true", "e2e_upgrade": "false", "event_name": "pull_request", "python": "true",
+    "site": "true", "desktop_updater": "true", "e2e_desktop_update": "false", "frontend": "true",
+    "deps": "true", "uv_lock": "true", "docker_meta": "true", "e2e_desktop_core": "false",
+    "scan": "true", "rust": "true", "remote_backends": "true", "catalog": "true", "e2e": "false",
+    "python_prod": "true", "npm_lock": "true",
+}
+_RUN_50907010299_RESULTS = {
+    "tests-os": "skipped", "lint": "success", "js-tests": "success", "rust-tests": "success",
+    "remote-backends": "success", "catalog-tests": "success", "bootstrap-installer": "success",
+    "e2e-desktop": "skipped", "e2e-desktop-core": "skipped", "e2e-desktop-update": "skipped",
+    "docs-site": "success", "repo-guards": "success",
+}
+
+
+def _run_50907010299(**results):
+    needs = {"detect": {"result": "success", "outputs": dict(_RUN_50907010299_LANES)},
+             "tests": {"result": "success", "outputs": {}}}
+    needs.update({name: {"result": result, "outputs": {}}
+                  for name, result in {**_RUN_50907010299_RESULTS, **results}.items()})
+    return needs
+
+
+def test_fork_policy_is_tests_os_on_the_fork_only():
+    assert required_results.FORK_SKIPPED_JOBS == {_FORK: frozenset({"tests-os"})}
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_fork_run_50907010299_with_green_tests_passes(release):
+    verdict = evaluate_gate(_run_50907010299(), release=release, repository=_FORK)
+    if release:  # release mode keeps its own rule: only the deferred Desktop E2E may skip
+        assert verdict["failed"] == ["e2e-desktop-core", "e2e-desktop-update"]
+    else:
+        assert verdict == {"ok": True, "failed": [], "allowed_skips": [
+            "e2e-desktop", "e2e-desktop-core", "e2e-desktop-update", "tests-os"]}
+
+
+@pytest.mark.parametrize("repository", [None, "", "NousResearch/hermes-agent", "partstablehq/hermes-agent",
+                                        "partstableHQ/other", "someone/hermes-agent"])
+def test_skipped_selected_tests_os_still_fails_off_the_fork(repository):
+    verdict = evaluate_gate(_run_50907010299(), repository=repository)
+    assert verdict["ok"] is False and verdict["failed"] == ["tests-os"]
+
+
+@pytest.mark.parametrize("changed,failed", [
+    ({"tests": "failure"}, ["tests"]),
+    ({"tests": "cancelled"}, ["tests"]),
+    ({"tests": "skipped"}, ["tests"]),
+    ({"lint": "failure"}, ["lint"]),
+    ({"tests-os": "failure"}, ["tests-os"]),
+    ({"tests-os": "cancelled"}, ["tests-os"]),
+    ({"tests-os": "action_required"}, ["tests-os"]),
+    ({"remote-backends": "skipped"}, ["remote-backends"]),
+    ({"catalog-tests": "skipped"}, ["catalog-tests"]),
+    ({"tests": "failure", "lint": "failure"}, ["lint", "tests"]),
+])
+def test_fork_rule_leaves_every_other_result_strict(changed, failed):
+    needs = _run_50907010299(**{k: v for k, v in changed.items() if k != "tests"})
+    if "tests" in changed:
+        needs["tests"]["result"] = changed["tests"]
+    verdict = evaluate_gate(needs, repository=_FORK)
+    assert verdict["ok"] is False and verdict["failed"] == failed
+
+
+def test_fork_rule_does_not_excuse_a_missing_tests_os():
+    needs = _run_50907010299()
+    del needs["tests-os"]
+    assert evaluate_gate(needs, repository=_FORK)["failed"] == ["tests-os"]
+
+
+@pytest.mark.parametrize("job", ["tests", "e2e-desktop-update", "remote-backends", "catalog-tests"])
+def test_fork_rule_does_not_excuse_another_selected_skip(job):
+    lanes = {"tests": "python", "e2e-desktop-update": "e2e_desktop_update",
+             "remote-backends": "remote_backends", "catalog-tests": "catalog"}
+    needs = {"detect": {"result": "success", "outputs": {lanes[job]: "true"}},
+             "tests-os": {"result": "skipped"}, job: {"result": "skipped"}}
+    assert evaluate_gate(needs, repository=_FORK)["failed"] == [job]
+
+
+@pytest.mark.parametrize("repository,code", [(_FORK, 0), ("NousResearch/hermes-agent", 1), (None, 1)])
+def test_cli_reads_the_repository_from_github_repository(tmp_path, repository, code):
+    env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_REPOSITORY", "GITHUB_OUTPUT")}
+    if repository is not None:
+        env["GITHUB_REPOSITORY"] = repository
+    child = subprocess.run(
+        [sys.executable, str(SCRIPT)], input=json.dumps(_run_50907010299()),
+        capture_output=True, text=True, timeout=30, env=env, check=False,
+    )
+    assert child.returncode == code, child.stdout + child.stderr
+    assert ("::error::1 job(s) failed: tests-os" in child.stdout) is (code == 1)
+
+
 @pytest.mark.parametrize("needs", [{}, None])
 @pytest.mark.parametrize("release", [False, True])
 def test_empty_needs_fails_closed(needs, release):
@@ -97,3 +195,231 @@ def test_cli_stdin_exit_codes_and_output(tmp_path, release, results, code, repor
     assert f"{key}={value}" in child.stdout
     for name, result in results.items():
         assert f"{name}: {result}" in child.stdout
+
+
+# --allow-superseded: a cancelled duplicate pull_request run of one push.
+_OWN = {"id": 1, "run_attempt": 1, "workflow_id": 7, "head_sha": "abc", "event": "pull_request",
+        "status": "in_progress", "conclusion": None, "run_started_at": "2026-11-09T11:45:30Z",
+        "head_branch": "fix/x", "head_repository": {"id": 99}}
+_CANCELLED_DETECT = {"detect": {"result": "cancelled", "outputs": {}}, "tests": {"result": "skipped"}}
+
+
+def _fake_fetch(runs, own=_OWN, attempt1="cancelled"):
+    """Serve the runs API: filter by head_sha/event and paginate like GitHub."""
+    calls = []
+    listing = [own, *runs]
+
+    def fetch(path):
+        calls.append(path)
+        if path == f"repos/o/r/actions/runs/{own['id']}":
+            return own
+        if path == f"repos/o/r/actions/runs/{own['id']}/attempts/1":
+            return {"conclusion": attempt1}
+        route, _, query = path.partition("?")
+        assert route == "repos/o/r/actions/workflows/7/runs", path
+        params = dict(urllib.parse.parse_qsl(query))
+        matching = [run for run in listing if run.get("workflow_id") == 7
+                    and all(run.get(k) == params[k] for k in ("head_sha", "event"))]
+        size, page = int(params["per_page"]), int(params["page"])
+        return {"total_count": len(matching),
+                "workflow_runs": matching[(page - 1) * size:page * size]}
+    return fetch, calls
+
+
+def _run_main(monkeypatch, capsys, needs, argv, fetch, run_id=1):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("GITHUB_RUN_ID", str(run_id))
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.setattr(sys, "stdin", __import__("io").StringIO(json.dumps(needs)))
+    code = required_results.main(argv, fetch=fetch)
+    return code, capsys.readouterr().out
+
+
+def _dup(**over):
+    return {**_OWN, "id": 2, **over}
+
+
+@pytest.mark.parametrize("other", [
+    # pending: the twin waits in the concurrency group until this run's always() gate ends
+    _dup(status="pending"), _dup(status="queued"), _dup(status="in_progress"),
+    _dup(status="completed", conclusion="success"),
+])
+def test_cancelled_duplicate_passes_when_twin_run_is_live(monkeypatch, capsys, other):
+    fetch, calls = _fake_fetch([other])
+    code, out = _run_main(monkeypatch, capsys, _CANCELLED_DETECT, ["--allow-superseded"], fetch)
+    assert code == 0
+    assert "run 2 on the same head SHA" in out
+    assert "::error::" not in out
+    assert "detect: cancelled" in out
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("other", [
+    None,  # the cancelled run is alone (manual cancel, or superseded by a newer SHA)
+    _dup(status="completed", conclusion="cancelled"),
+    _dup(status="completed", conclusion="failure"),
+    _dup(head_sha="def"), _dup(workflow_id=8), _dup(event="push"),
+])
+def test_cancelled_run_without_live_twin_still_fails(monkeypatch, capsys, other):
+    fetch, _ = _fake_fetch([] if other is None else [other])
+    code, out = _run_main(monkeypatch, capsys, _CANCELLED_DETECT, ["--allow-superseded"], fetch)
+    assert code == 1
+    assert "::error::1 job(s) failed: detect" in out
+
+
+@pytest.mark.parametrize("other", [_dup(head_sha="def"), _dup(workflow_id=8), _dup(event="push")])
+def test_find_superseding_run_ignores_a_twin_of_another_sha_workflow_or_event(other):
+    # The client re-checks every key, so a listing the API failed to filter still cannot delegate.
+    assert required_results.find_superseding_run(_OWN, [other]) is None
+
+
+# Another PR on the same SHA (pull_requests is empty on fork runs, so the PR
+# cannot be matched): its runs come from a different branch or head repository.
+@pytest.mark.parametrize("own,other", [
+    (_OWN, _dup(head_branch="other")),
+    (_OWN, _dup(head_repository={"id": 100})),
+    (_OWN, _dup(head_repository=None)),
+    ({**_OWN, "head_repository": None}, _dup(head_repository=None)),
+    ({**_OWN, "head_branch": None}, _dup(head_branch=None)),
+])
+def test_a_twin_from_another_branch_or_head_repository_cannot_carry_the_verdict(monkeypatch, capsys,
+                                                                                 own, other):
+    fetch, _ = _fake_fetch([other], own=own)
+    code, out = _run_main(monkeypatch, capsys, _CANCELLED_DETECT, ["--allow-superseded"], fetch)
+    assert code == 1
+    assert "::error::1 job(s) failed: detect" in out
+
+
+# A fork run held for approval: attempt 1 ran nothing, and once approved the
+# lower-id twin can start later and cancel the higher-id one (#151184, #150842).
+_APPROVED = {**_OWN, "id": 2, "run_attempt": 2}
+
+
+@pytest.mark.parametrize("attempt1,other,code", [
+    ("action_required", _dup(id=1, run_attempt=2, run_started_at="2026-11-09T11:45:33Z"), 0),
+    # a real rerun of an attempt that ran never delegates
+    ("cancelled", _dup(id=1, run_attempt=2, run_started_at="2026-11-09T11:45:33Z"), 1),
+    # the twin started first, so it was the one cancelled (or cancelling nothing)
+    ("action_required", _dup(id=1, run_attempt=2, run_started_at="2026-11-09T11:45:29Z"), 1),
+])
+def test_approved_fork_duplicate_delegates_to_the_later_starter(monkeypatch, capsys, attempt1,
+                                                                 other, code):
+    fetch, _ = _fake_fetch([other], own=_APPROVED, attempt1=attempt1)
+    got, _ = _run_main(monkeypatch, capsys, _CANCELLED_DETECT, ["--allow-superseded"], fetch,
+                       run_id=2)
+    assert got == code
+
+
+def test_a_higher_id_twin_that_started_earlier_cannot_carry_the_verdict():
+    own = {**_OWN, "run_started_at": "2026-11-09T11:45:33Z"}
+    assert required_results.find_superseding_run(own, [_dup()]) is None
+
+
+@pytest.mark.parametrize("own,other", [
+    # newer -> older: the older run cannot carry the verdict for the run that superseded it
+    ({**_OWN, "id": 2}, _dup(id=1)),
+    ({**_OWN, "id": 2}, _dup(id=1, status="completed", conclusion="success")),
+    # a rerun of the cancelled run never delegates, even to a newer live twin
+    ({**_OWN, "run_attempt": 2}, _dup()),
+    ({**_OWN, "run_attempt": 3}, _dup()),
+    ({**_OWN, "run_attempt": None}, _dup()),
+])
+def test_delegation_only_points_forward_from_a_first_attempt(monkeypatch, capsys, own, other):
+    fetch, _ = _fake_fetch([other], own=own)
+    code, out = _run_main(monkeypatch, capsys, _CANCELLED_DETECT, ["--allow-superseded"], fetch,
+                          run_id=own["id"])
+    assert code == 1
+    assert "::error::1 job(s) failed: detect" in out
+
+
+def _cancelled_twins(count, first_id=10):
+    return [_dup(id=first_id + i, status="completed", conclusion="cancelled") for i in range(count)]
+
+
+def test_successor_on_a_later_page_is_found(monkeypatch, capsys):
+    fetch, calls = _fake_fetch([*_cancelled_twins(150), _dup(id=500)])
+    code, out = _run_main(monkeypatch, capsys, _CANCELLED_DETECT, ["--allow-superseded"], fetch)
+    assert code == 0
+    assert "run 500 on the same head SHA" in out
+    pages = [dict(urllib.parse.parse_qsl(c.partition("?")[2])) for c in calls[1:]]
+    assert [p["page"] for p in pages] == ["1", "2"]
+    assert all(p["event"] == "pull_request" and p["head_sha"] == "abc" for p in pages)
+
+
+@pytest.mark.parametrize("twins,pages", [(150, 2), (98, 1), (2000, 10)])
+def test_exhausted_pages_without_successor_fail(monkeypatch, capsys, twins, pages):
+    # 2000 cancelled twins: the live run lies past the page bound and is never read.
+    fetch, calls = _fake_fetch([*_cancelled_twins(twins), _dup(id=5000)] if twins == 2000
+                               else _cancelled_twins(twins))
+    code, out = _run_main(monkeypatch, capsys, _CANCELLED_DETECT, ["--allow-superseded"], fetch)
+    assert code == 1
+    assert "::error::1 job(s) failed: detect" in out
+    assert len(calls) == 1 + pages
+
+
+def test_api_error_on_a_later_page_fails_closed(monkeypatch, capsys):
+    serve, _ = _fake_fetch([*_cancelled_twins(150), _dup(id=500)])
+
+    def fetch(path):
+        if "page=2" in path:
+            raise OSError("api down")
+        return serve(path)
+    code, out = _run_main(monkeypatch, capsys, _CANCELLED_DETECT, ["--allow-superseded"], fetch)
+    assert code == 1
+    assert "keeping the failure" in out
+
+
+def test_two_cancelled_duplicates_cannot_vouch_for_each_other(monkeypatch, capsys):
+    # A (id 1) is cancelled by B (id 2); B is then cancelled while A's always() gate still
+    # runs, so each gate sees the other run still in progress. At most one may pass.
+    run_a = {**_OWN, "id": 1}
+    run_b = {**_OWN, "id": 2}
+    codes = {}
+    for own, other in ((run_a, run_b), (run_b, run_a)):
+        fetch, _ = _fake_fetch([other], own=own)
+        codes[own["id"]], _ = _run_main(monkeypatch, capsys, _CANCELLED_DETECT,
+                                        ["--allow-superseded"], fetch, run_id=own["id"])
+    assert codes == {1: 0, 2: 1}
+
+
+@pytest.mark.parametrize("needs", [
+    {"detect": {"result": "cancelled"}, "tests": {"result": "failure"}},
+    {"detect": {"result": "success", "outputs": {"python": "true"}}, "tests-os": {"result": "cancelled"}},
+    {},
+])
+def test_real_failures_never_consult_the_api(monkeypatch, capsys, needs):
+    def fetch(path):
+        raise AssertionError(f"unexpected API call {path}")
+    code, out = _run_main(monkeypatch, capsys, needs, ["--allow-superseded"], fetch)
+    assert code == 1
+    assert "::error::" in out
+
+
+def _api_down(path):
+    raise OSError("api down")
+
+
+@pytest.mark.parametrize("fetch", [
+    _api_down, lambda path: {}, lambda path: None,
+    # a non-object runs page: AttributeError on .get must still print the report
+    lambda path: _OWN if path.endswith("runs/1") else [],
+])
+def test_lookup_error_fails_closed(monkeypatch, capsys, fetch):
+    code, out = _run_main(monkeypatch, capsys, _CANCELLED_DETECT, ["--allow-superseded"], fetch)
+    assert code == 1
+    assert "keeping the failure" in out
+    assert "::error::1 job(s) failed: detect" in out
+
+
+def test_without_flag_cancelled_duplicate_still_fails(monkeypatch, capsys):
+    def fetch(path):
+        raise AssertionError(path)
+    code, _ = _run_main(monkeypatch, capsys, _CANCELLED_DETECT, [], fetch)
+    assert code == 1
+
+
+def test_release_rejects_allow_superseded(monkeypatch, capsys):
+    with pytest.raises(SystemExit) as exc:
+        _run_main(monkeypatch, capsys, _CANCELLED_DETECT, ["--release", "--allow-superseded"],
+                  lambda path: None)
+    assert exc.value.code == 2

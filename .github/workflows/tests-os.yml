@@ -11,8 +11,8 @@ name: OS-specific tests
 # reproducing any of the OS behaviour that branch exists for. This workflow
 # is where those markers actually execute:
 #
-#   macos    → ``-m platforms``    on blacksmith-12vcpu-macos-latest
-#   windows  → ``-m platforms``    on blacksmith-32vcpu-windows-2025 and windows-latest-32-arm-core
+#   macos    → ``-m platforms``    on macos-15
+#   windows  → ``-m platforms``    on windows-2025 and windows-latest-32-arm-core
 #
 # (tests/conftest.py's ``pytest_collection_modifyitems`` hook skips
 # foreign-OS ``platforms(...)`` markers on each host, so one shared ``-m
@@ -75,6 +75,8 @@ concurrency:
 
 jobs:
   os-tests:
+    # partstableHQ fork: Linux-only CI; macOS/Windows lanes skip on this fork (they still run upstream).
+    if: github.repository != 'partstableHQ/hermes-agent'
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 60 }}
@@ -240,7 +242,7 @@ jobs:
     # interpreter selection, non-ASCII profile paths and tool ACLs, partial-clone fetch and
     # venv holders. Its own workflow so wine2e-install/** pushes can run it alone.
     name: Windows install + update E2E
-    if: inputs.e2e_upgrade
+    if: inputs.e2e_upgrade && github.repository != 'partstableHQ/hermes-agent'
     uses: ./.github/workflows/windows-install-update-e2e.yml
     with:
       commit: ${{ inputs.commit }}
@@ -260,11 +262,11 @@ jobs:
     # Windows race that passes on retry is still a race. Tracked Windows bugs are strict
     # xfails (per-file KNOWN tables), so a fix turns this job red until the entry goes.
     name: Windows E2E (real processes)
-    if: inputs.e2e
-    # 32-core like os-tests' Windows row: seven files run in parallel and each spawns
-    # process trees; on the 4-vCPU image the suite step took 153-171 s (job 4.7-5.6 min),
-    # here 124 s (job 3.1 min), with headroom against scheduling-starved timeouts.
-    runs-on: blacksmith-32vcpu-windows-2025
+    if: inputs.e2e && github.repository != 'partstableHQ/hermes-agent'
+    # Seven files, six at a time, each spawning process trees; on the 4-vCPU image the
+    # suite step took 153-171 s (job 4.7-5.6 min), on 32 cores 124 s (job 3.1 min). 8 cores
+    # measured as fast as 32 (job 3.4 vs 3.45 min).
+    runs-on: windows-2025
     timeout-minutes: 25
     steps:
       - name: Checkout code
