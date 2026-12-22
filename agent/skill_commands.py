@@ -899,47 +899,51 @@ def fatal_missing_skill_pins(
     is the authority there. Keep in lockstep with ``_load_skill_blocks``' disabled /
     missing semantics; the lockstep test proves it against ``build_preloaded_skills_prompt``.
     """
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from contextlib import ExitStack
 
     identifiers = [(raw or "").strip() for raw in skill_identifiers]
-    token = None
-    if profile is not None:
-        try:
-            from hermes_cli.profiles import get_profile_dir
-            home = get_profile_dir(profile)
-            if not home.is_dir():
+    with ExitStack() as scope:
+        if profile is not None:
+            try:
+                from agent.runtime_scope import bind_profile_scope
+                from hermes_cli.profiles import get_profile_dir
+                home = get_profile_dir(profile)
+                if not home.is_dir():
+                    return None
+                # Resolution only: no secret is read, so the probe binds without hydrating them.
+                scope.enter_context(bind_profile_scope(home, hydrate_secrets=False))
+            except Exception:
+                logger.debug("skills-pin probe could not resolve profile home %r — failing open",
+                             profile, exc_info=True)
                 return None
-            token = set_hermes_home_override(str(home))
+        try:
+            return _resolve_skill_pins(identifiers)
         except Exception:
-            logger.debug("skills-pin probe could not resolve profile home %r — failing open",
-                         profile, exc_info=True)
+            logger.debug("skills-pin availability probe failed — failing open", exc_info=True)
             return None
-    try:
-        loaded_names: list[str] = []
-        missing: list[str] = []
-        seen: set[str] = set()
-        disabled = _disabled_skill_names()
-        for identifier in identifiers:
-            if not identifier or identifier in seen:
-                continue
-            seen.add(identifier)
-            payload = _load_skill_payload(identifier, respect_safe_worker=False)
-            if not payload:
-                missing.append(identifier)
-                continue
-            skill_name = payload[2]
-            if disabled and (skill_name in disabled or identifier in disabled
-                             or (":" in skill_name and skill_name.split(":", 1)[1] in disabled)):
-                missing.append(identifier)
-                continue
-            loaded_names.append(skill_name)
-        return loaded_names, missing
-    except Exception:
-        logger.debug("skills-pin availability probe failed — failing open", exc_info=True)
-        return None
-    finally:
-        if token is not None:
-            reset_hermes_home_override(token)
+
+
+def _resolve_skill_pins(identifiers: list[str]) -> tuple[list[str], list[str]]:
+    """``(loaded_names, missing_identifiers)`` for *identifiers* under the bound home."""
+    loaded_names: list[str] = []
+    missing: list[str] = []
+    seen: set[str] = set()
+    disabled = _disabled_skill_names()
+    for identifier in identifiers:
+        if not identifier or identifier in seen:
+            continue
+        seen.add(identifier)
+        payload = _load_skill_payload(identifier, respect_safe_worker=False)
+        if not payload:
+            missing.append(identifier)
+            continue
+        skill_name = payload[2]
+        if disabled and (skill_name in disabled or identifier in disabled
+                         or (":" in skill_name and skill_name.split(":", 1)[1] in disabled)):
+            missing.append(identifier)
+            continue
+        loaded_names.append(skill_name)
+    return loaded_names, missing
 
 
 def resolve_auto_load_skills(user_config: dict | None = None) -> list[str]:
