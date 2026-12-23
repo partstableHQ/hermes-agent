@@ -131,7 +131,7 @@ def test_crash_during_review_run_requeues_to_review(kanban_home: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_rate_limited_exit_during_review_run_requeues_to_review_without_cost(
+def test_rate_limited_exit_during_review_run_requeues_to_review_and_counts_a_failure(
     kanban_home: Path,
 ) -> None:
     with kbc.connect() as conn:
@@ -155,9 +155,10 @@ def test_rate_limited_exit_during_review_run_requeues_to_review_without_cost(
         kbd.detect_crashed_workers(conn)
         row = _row(conn, tid)
         assert row["status"] == "review"
-        # Quota-wall exits never count against the breaker (documented
-        # exemption, kanban_db_dispatch.py _reclaim_dead_workers).
-        assert row["consecutive_failures"] == 0
+        # A provider refusal (exit 75) is a failure: it counts against the
+        # breaker like any crash, and the crash event marks it as a refusal.
+        assert row["consecutive_failures"] == 1
+        assert _latest_crash_payload(conn, tid).get("provider_refusal") is True
 
 
 # ---------------------------------------------------------------------------
