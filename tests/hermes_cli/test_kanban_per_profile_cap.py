@@ -26,7 +26,9 @@ def isolated_kanban_home_with_profiles(monkeypatch):
     monkeypatch.setenv("HERMES_HOME", test_home)
     for mod in list(sys.modules.keys()):
         if mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants":
-            del sys.modules[mod]
+            # monkeypatch restores the originals on teardown, so later test
+            # files keep the module objects the conftest neutralizers patch.
+            monkeypatch.delitem(sys.modules, mod)
     from hermes_cli import kanban_db
     from hermes_cli import kanban_db_dispatch
     # The module purge above discards the conftest's memory-sample neutralizer;

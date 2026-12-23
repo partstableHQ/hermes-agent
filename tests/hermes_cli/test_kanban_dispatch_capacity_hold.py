@@ -273,3 +273,18 @@ def test_describe_suppression_carries_hold_summary(kanban_home, all_assignees_sp
         res = kbd.dispatch_once(conn, dry_run=True)
     line = kbd.describe_suppression([res])
     assert "capacity_hold=source=hold_file: disk 91% >= 85%" in line
+
+
+def test_review_reservation_skips_held_review_rows(kanban_home, all_assignees_spawnable):
+    """Budget 1 while held: a sub-floor review card (which the hold defers) must
+    not reserve the only slot, or the admitted p80 ready card never spawns."""
+    _write_hold(kanban_home, held=True)
+    with kbc.connect() as conn:
+        high = kb.create_task(conn, title="ready p80", assignee="alice", priority=80)
+        low = kb.create_task(conn, title="review p40", assignee="bob", priority=40)
+        conn.execute("UPDATE tasks SET status='review' WHERE id=?", (low,))
+        conn.commit()
+        res = kbd.dispatch_once(conn, dry_run=True, max_spawn=1)
+        low_status = kb.get_task(conn, low).status
+    assert res.spawned == [(high, "alice", "")]
+    assert low_status == "review"  # deferred, untouched

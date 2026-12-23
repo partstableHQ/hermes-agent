@@ -1978,6 +1978,7 @@ def _any_spawnable_review(
     *,
     per_profile_cap: Optional[int] = None,
     per_profile_running: Optional[dict[str, int]] = None,
+    min_priority: int = 0,
 ) -> bool:
     """Mirror review dispatch gates before reserving ready-lane capacity.
 
@@ -1993,8 +1994,8 @@ def _any_spawnable_review(
     running = per_profile_running or {}
     for row in review_rows:
         assignee = row["assignee"]
-        if not assignee:
-            continue
+        if not assignee or (row["priority"] or 0) < min_priority:
+            continue  # unassigned, or deferred by the capacity hold this tick
         if profile_exists is not None and not profile_exists(assignee):
             continue
         from hermes_cli.kanban_db_dispatch_skills import unspawnable_skill_pins
@@ -2095,6 +2096,7 @@ def _dispatch_once_locked(
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
         conn, review_rows,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        min_priority=CAPACITY_HOLD_MIN_PRIORITY if hold.held else 0,
     ):
         ready_budget = max(spawn_budget - 1, 0)
     lane_kwargs: dict[str, Any] = dict(
