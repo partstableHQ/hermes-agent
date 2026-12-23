@@ -204,3 +204,56 @@ def test_worker_books_skills_exit_code_before_crashing(tmp_path, monkeypatch):
     assert crashed == [task_id]
     assert parked is not None and parked.status == "blocked"
     assert "unavailable pinned skills" in (parked.last_failure_error or "")
+
+
+def _profile_with_own_skill(tmp_path, name, skill=None):
+    """A profile dir under the isolated home, with *skill* installed in ITS OWN skills dir."""
+    prof = tmp_path / ".hermes" / "profiles" / name
+    prof.mkdir(parents=True, exist_ok=True)
+    if skill:
+        sdir = prof / "skills" / skill
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "SKILL.md").write_text(
+            f"---\nname: {skill}\ndescription: Description for {skill}.\n---\n\n# {skill}\n",
+            encoding="utf-8")
+    return prof
+
+
+def test_pin_probe_resolves_against_the_assignee_profile_home(tmp_path, monkeypatch):
+    """The probe must read the ASSIGNEE's skills, not the prober's (t_650419a5 / HX016
+    bind_profile_scope swap). SKILLS_DIR is deliberately NOT patched here: resolution has
+    to go through the bound profile home, or the dispatcher would judge every card by its
+    own profile's skills and strand cards whose pins exist only on the assignee."""
+    _isolated_home(tmp_path, monkeypatch)
+    from tools import skills_tool
+    monkeypatch.setattr(skills_tool, "_SKILLS_CACHE", {})
+    import agent.skill_utils as su
+    monkeypatch.setattr(su, "get_disabled_skill_names", lambda platform=None: set())
+    _profile_with_own_skill(tmp_path, "alice", "alice-only")
+    _profile_with_own_skill(tmp_path, "bob")
+    from agent.skill_commands import fatal_missing_skill_pins
+    assert fatal_missing_skill_pins(["alice-only"], profile="alice") == (["alice-only"], [])
+    assert fatal_missing_skill_pins(["alice-only"], profile="bob") == ([], ["alice-only"])
+    # the prober's own home does not carry the skill either: only the bind can find it
+    assert fatal_missing_skill_pins(["alice-only"]) == ([], ["alice-only"])
+
+    from hermes_cli import profiles
+    monkeypatch.setattr(profiles, "profile_exists", lambda _: True)
+    with kbc.connect() as conn:
+        ok = kb.create_task(conn, title="alice card", assignee="alice", skills=["alice-only"])
+        bad = kb.create_task(conn, title="bob card", assignee="bob", skills=["alice-only"])
+        res = kbd.dispatch_once(conn, dry_run=True, spawn_fn=_no_spawn)
+    assert bad in res.skipped_skills_unavailable
+    assert ok not in res.skipped_skills_unavailable
+
+
+def test_pin_probe_fails_open_inside_a_hosted_scope(tmp_path, monkeypatch):
+    """bind_profile_scope refuses inside a hosted scope; the probe must turn that into
+    "cannot determine" (None) so the gate fails open instead of raising into the tick."""
+    _isolated_home(tmp_path, monkeypatch)
+    _profile_with_own_skill(tmp_path, "alice", "alice-only")
+    from agent.skill_commands import fatal_missing_skill_pins
+    from hermes_scope import Principal, Scope, push_state
+    hosted = Scope("acme", "agent-7", Principal("u1"), owner=Principal("u1"), can_administer=False)
+    with push_state(scope=hosted):
+        assert fatal_missing_skill_pins(["alice-only"], profile="alice") is None
