@@ -1,6 +1,9 @@
 {
   "name": "@hermes/bootstrap-installer",
   "private": true,
+  "engines": {
+    "npm": "npm is refused here: run pnpm install --frozen-lockfile at the repository root"
+  },
   "version": "0.0.0",
   "description": "Hermes Setup — signed installer that drives scripts/install.ps1 with a polished native UI.",
   "type": "module",
@@ -20,7 +23,6 @@
   },
   "dependencies": {
     "@nanostores/react": "1.1.0",
-    "@nous-research/ui": "0.19.1",
     "@tailwindcss/typography": "0.5.20",
     "@tailwindcss/vite": "4.3.3",
     "@tauri-apps/api": "2.12.2",
