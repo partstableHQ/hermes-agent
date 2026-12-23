@@ -20,6 +20,7 @@ from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
+from utils.env import is_truthy_value
 from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
@@ -87,7 +88,10 @@ def _orchestrator_in_dispatched_runs_enabled() -> bool:
     ``config.yaml`` sets it true is affected — every other profile keeps the
     existing hard refusal, byte for byte."""
     try:
-        return bool(cfg_get(load_config(), "kanban", "orchestrator_in_dispatched_runs", default=False))
+        # is_truthy_value, not bool(): a hand-quoted "false"/"0"/"no"/"off" (or an
+        # ${ENV} placeholder expanding to one) is a non-empty string and must not opt in.
+        return is_truthy_value(
+            cfg_get(load_config(), "kanban", "orchestrator_in_dispatched_runs"), default=False)
     except Exception:  # health: allow BLE001 -- same fail-safe shape as _profile_has_kanban_toolset above; a config read must never crash a tool-visibility check
         return False
 

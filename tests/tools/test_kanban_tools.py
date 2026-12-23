@@ -1720,3 +1720,58 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+@pytest.mark.parametrize(
+    "yaml_value, env",
+    [
+        ('"false"', None),
+        ('"0"', None),
+        ('"no"', None),
+        ('"off"', None),
+        ('"${QC_ORCH_OPTIN}"', "false"),
+    ],
+)
+def test_string_off_values_do_not_opt_in(monkeypatch, worker_env, yaml_value, env):
+    """A quoted off-value in the profile's REAL config.yaml (or an env
+    placeholder expanding to one) is a non-empty string; it must not opt the
+    profile in. Uses no load_config monkeypatch: the real config file is read."""
+    if env is not None:
+        monkeypatch.setenv("QC_ORCH_OPTIN", env)
+    from pathlib import Path as _Path
+    home = _Path(os.environ["HERMES_HOME"])
+    (home / "config.yaml").write_text(
+        f"kanban:\n  orchestrator_in_dispatched_runs: {yaml_value}\n", encoding="utf-8")
+
+    from tools import kanban_tools as kt
+    assert kt._orchestrator_in_dispatched_runs_enabled() is False
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        other = kb.create_task(conn, title="blocked sibling", assignee="peer")
+        kb.block_task(conn, other, reason="waiting")
+    finally:
+        conn.close()
+
+    d = json.loads(kt._handle_unblock({"task_id": other}))
+    assert d.get("ok") is not True
+
+    conn = kbc.connect()
+    try:
+        task = kb.get_task(conn, other)
+        assert task is not None and task.status == "blocked"
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("yaml_value", ["true", '"true"', '"yes"'])
+def test_truthy_config_values_opt_in(worker_env, yaml_value):
+    """The real opt-in values still opt in when read from a real config.yaml."""
+    from pathlib import Path as _Path
+    home = _Path(os.environ["HERMES_HOME"])
+    (home / "config.yaml").write_text(
+        f"kanban:\n  orchestrator_in_dispatched_runs: {yaml_value}\n", encoding="utf-8")
+    from tools import kanban_tools as kt
+    assert kt._orchestrator_in_dispatched_runs_enabled() is True
