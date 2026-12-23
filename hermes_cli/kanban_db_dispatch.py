@@ -32,6 +32,7 @@ from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_lo
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
+    from hermes_cli.kanban_db_dispatch_dead_workers import _CrashSweep
 
 
 # After this many consecutive non-success attempts on a task/profile the
@@ -93,6 +94,11 @@ class DispatchResult:
     Code terminal like ``orion-cc``), not a Hermes profile. Expected steady-state
     on multi-lane setups, NOT operator-actionable; tracked apart so health
     telemetry can tell "stuck" from "correctly idle"."""
+    skipped_skills_unavailable: list[str] = field(default_factory=list)
+    """Task ids refused this tick because their skills pins are ALL unresolvable on the
+    assignee profile (t_650419a5): no worker was spawned, per-task
+    ``skipped_skills_unavailable`` evidence was written once, and the card auto-recovers
+    on a later tick once the pins resolve."""
     skipped_per_profile_capped: list[tuple[str, str, int]] = field(default_factory=list)
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
@@ -228,6 +234,8 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
         return ("rate_limited", code)
     if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
         return ("terminal_provider", code)
+    if code == _kb.KANBAN_SKILLS_UNAVAILABLE_EXIT_CODE:
+        return ("skills_unavailable", code)
     return ("nonzero_exit", code)
 
 
@@ -964,143 +972,13 @@ _PROTOCOL_VIOLATION_ERROR = (
 )
 
 
-@dataclass
-class _DeadWorker:
-    """How ``detect_crashed_workers`` should book one dead worker."""
-
-    kind: str
-    code: Optional[int]
-    error_text: str
-    event_kind: str
-    event_payload: dict
-    protocol_violation: bool = False
-    rate_limited: bool = False
-    """Rollback-tolerant: nothing sets this since the 2026-12-20
-    refusal-as-failure flip (refusals book as ``crashed``); kept wired so the
-    documented undo (neutral requeue) needs no code changes. The downstream
-    plumbing it feeds — ``sweep.rate_limited``/``_last_rate_limited``/
-    ``DispatchResult.rate_limited``, the suppression counter and the ops JSON
-    ``rate_limited`` field — stays shape-stable, permanently empty."""
-    terminal_provider: bool = False
-    """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
-    credential/model — trips the breaker on this first occurrence."""
-
-    @property
-    def run_outcome(self) -> str:
-        # Rollback-tolerant (see ``rate_limited``): the ``rate_limited`` branch
-        # is dead since the 2026-12-20 refusal-as-failure flip — refusals
-        # record as ``crashed``.
-        return "rate_limited" if self.rate_limited else "crashed"
-
-
-def _classify_dead_worker(
-    pid: int, claimer: Optional[str], exit_code=None, *, task_id: Optional[str] = None,
-    board: Optional[str] = None,
-) -> _DeadWorker:
-    """Map a dead worker's reaped exit status to its reclaim bookkeeping.
-
-    A clean exit or a crash carries the worker's own last output (``worker_output``
-    in the event payload, appended to the error text) so the board and the retry
-    worker see WHY instead of a bare label; a rate-limited requeue does not need it.
-    """
-    dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
-    if task_id and not dead.rate_limited:
-        worker_output = _worker_final_output(task_id, board=board)
-        if worker_output:
-            dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
-            dead.event_payload["worker_output"] = worker_output
-    return dead
-
-
-def _classify_dead_worker_exit(
-    pid: int,
-    claimer: Optional[str],
-    exit_code=None,
-    *,
-    task_id: Optional[str] = None,
-    board: Optional[str] = None,
-) -> _DeadWorker:
-    """Exit status -> reclaim bookkeeping, before the worker's own words are folded in.
-
-    ``exit_code`` is the authority's exact-run result for a managed worker (a child of the
-    profile owner, never of this dispatcher, so it cannot be reaped here). Otherwise the reap
-    registry only knows children of THIS process; a per-tick dispatcher reads the exit trailer
-    the worker left in its log instead, so the same death gets the same booking (protocol
-    violation / rate-limit requeue / crash) as under the gateway-embedded dispatcher. A worker
-    that never reached its exit epilogue (killed, OOM) leaves no trailer and stays a plain crash.
-    """
-    kind, code = _classify_worker_exit(pid)
-    if exit_code is not None:
-        kind, code = _exit_code_kind(int(exit_code))
-    elif kind == "unknown" and task_id:
-        logged = _worker_log_exit_code(task_id, board=board)
-        if logged is not None:
-            kind, code = _exit_code_kind(logged)
-    if kind == "clean_exit":
-        # rc=0 while still ``running``: usually the work succeeded and only the
-        # paperwork was skipped; the corrective sentence reaches the retry
-        # worker via ``build_worker_context``.
-        return _DeadWorker(
-            kind, code, _PROTOCOL_VIOLATION_ERROR, "protocol_violation",
-            # ``protocol_violation`` is the durable marker for
-            # _protocol_violation_streak: _end_run copies this payload into the
-            # run metadata.
-            {"pid": pid, "claimer": claimer, "exit_code": code, "protocol_violation": True},
-            protocol_violation=True,
-        )
-    if kind == "rate_limited":
-        # CEO reset 2026-12-20: a provider refusal (zai 1302/429) is a FAILURE.
-        # No neutral requeue and no 300s rate-limit cooldown: the run records
-        # as a crash, the card's consecutive_failures increments, and the
-        # breaker stops the card after kanban.failure_limit (2).
-        # Undo: restore kanban_db_dispatch.py.bak-20261220-* (neutral requeue).
-        return _DeadWorker(
-            kind, code,
-            f"pid {pid} exited rate-limited (quota wall, exit {code}) — provider refusal counts as a failure (CEO reset 2026-12-20)",
-            "crashed",
-            {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "provider_refusal": True},
-        )
-    if kind == "terminal_provider":
-        # The worker classified its own provider failure as unhealable (credential
-        # revoked, model gone): every further spawn would hit the same wall, so
-        # ``_account_crashes`` trips the breaker now instead of after ``failure_limit``.
-        return _DeadWorker(
-            kind, code,
-            f"pid {pid} exited on a terminal provider error (exit {code}): the provider rejected "
-            "this profile's credential or model — fix the configuration, then unblock.",
-            "crashed",
-            {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "terminal_provider": True},
-            terminal_provider=True,
-        )
-    if kind == "nonzero_exit":
-        error_text = f"pid {pid} exited with code {code}"
-    elif kind == "signaled":
-        error_text = f"pid {pid} killed by signal {code}"
-    else:
-        error_text = f"pid {pid} not alive"
-    event_payload = {"pid": pid, "claimer": claimer}
-    if code is not None and kind != "unknown":
-        event_payload["exit_kind"] = kind
-        event_payload["exit_code"] = code
-    return _DeadWorker(kind, code, error_text, "crashed", event_payload)
-
-
-@dataclass
-class _CrashSweep:
-    """Everything ``detect_crashed_workers`` collects inside its reclaim txn."""
-
-    crashed: list[str] = field(default_factory=list)
-    rate_limited: list[str] = field(default_factory=list)
-    # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
-    # ``_record_task_failure`` (needs its own write_txn).
-    crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
-    # Worker-exit observer payloads, fired only after every reclaim/accounting
-    # txn has committed.
-    exited_hook_payloads: list[dict] = field(default_factory=list)
-
-
 def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
-    """Release every host-local ``running`` task whose worker PID is dead."""
+    """Release every host-local ``running`` task whose worker PID is dead.
+
+    Death classes (``_DeadWorker``/``_CrashSweep``/``_classify_dead_worker*``) live in
+    the ``kanban_db_dispatch_dead_workers`` sibling; this facade keeps the reclaim txn
+    and the monkeypatched liveness/trailer seams."""
+    from hermes_cli.kanban_db_dispatch_dead_workers import _CrashSweep, _classify_dead_worker
     sweep = _CrashSweep()
     with _kb.write_txn(conn):
         rows = conn.execute(
@@ -1236,6 +1114,19 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 release_claim=False,
                 end_run=False,
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
+            )
+        elif dead.skills_unavailable:
+            # A pin/profile configuration error: no retry heals it either, so trip the
+            # breaker on this FIRST occurrence, sticky — ``recompute_ready`` must not
+            # auto-resume before the pins or the profile change (t_650419a5).
+            tripped = _record_task_failure(
+                conn, tid,
+                error=error_text,
+                outcome="crashed",
+                force_trip=True,
+                release_claim=False,
+                end_run=False,
+                event_payload_extra={"pid": pid, "claimer": claimer, "skills_unavailable": True},
             )
         else:
             is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
@@ -1851,6 +1742,34 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
+def _refuse_nonspawnable_profile(
+    conn: sqlite3.Connection, result: DispatchResult, task_id: str, assignee: str, dry_run: bool,
+) -> bool:
+    """True (spawn refused, evidence recorded) when the assignee is not a spawnable profile."""
+    # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
+    # would fail ``hermes -p <assignee>`` at startup and loop ready→crash→ready
+    # forever. Bucketed apart from skipped_unassigned: the operator cannot fix
+    # it by assigning a profile, and health telemetry suppresses "stuck" for it.
+    profile_exists = _profile_exists_fn()
+    if profile_exists is None or profile_exists(assignee):
+        return False
+    result.skipped_nonspawnable.append(task_id)
+    # Per-task diagnostic so ``show``/``tail`` name the missing profile instead of leaving
+    # the card in ``ready`` with zero board evidence (#122422). Unlike a respawn guard the
+    # condition never expires on its own, so write it once: a repeat only when something
+    # else happened on the card since (reassign, comment) — not one row per tick forever,
+    # and not one row per foreign home per tick on a shared board (#101015).
+    if not dry_run:
+        with _kb.write_txn(conn):
+            last = conn.execute(
+                "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+            if (last is None or last["kind"] != "skipped_nonspawnable"
+                    or last["payload"] != _kb._json_or_null({"assignee": assignee})):
+                _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
+    return True
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -1872,26 +1791,15 @@ def _dispatch_lane_task(
     skip is recorded on ``result``.
     """
     task_id = row["id"]
-    # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
-    # would fail ``hermes -p <assignee>`` at startup and loop ready→crash→ready
-    # forever. Bucketed apart from skipped_unassigned: the operator cannot fix
-    # it by assigning a profile, and health telemetry suppresses "stuck" for it.
-    profile_exists = _profile_exists_fn()
-    if profile_exists is not None and not profile_exists(assignee):
-        result.skipped_nonspawnable.append(task_id)
-        # Per-task diagnostic so ``show``/``tail`` name the missing profile instead of leaving
-        # the card in ``ready`` with zero board evidence (#122422). Unlike a respawn guard the
-        # condition never expires on its own, so write it once: a repeat only when something
-        # else happened on the card since (reassign, comment) — not one row per tick forever,
-        # and not one row per foreign home per tick on a shared board (#101015).
-        if not dry_run:
-            with _kb.write_txn(conn):
-                last = conn.execute(
-                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
-                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
-                if (last is None or last["kind"] != "skipped_nonspawnable"
-                        or last["payload"] != _kb._json_or_null({"assignee": assignee})):
-                    _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
+    if _refuse_nonspawnable_profile(conn, result, task_id, assignee, dry_run):
+        return False
+    # A card whose skills pins are ALL unresolvable on the assignee profile makes every
+    # spawned worker exit ``KANBAN_SKILLS_UNAVAILABLE_EXIT_CODE`` before its first turn
+    # (pins preload at gateway/session_kanban._run_task_turns; t_650419a5 crash-looped 4x
+    # that way). Refuse the spawn and leave write-once per-task evidence instead of
+    # spending a crash per tick; the card auto-recovers once the pins resolve.
+    from hermes_cli.kanban_db_dispatch_skills import refuse_if_unspawnable
+    if refuse_if_unspawnable(conn, result, task_id, assignee, dry_run):
         return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
@@ -2106,6 +2014,11 @@ def _any_spawnable_review(
         if not assignee:
             continue
         if profile_exists is not None and not profile_exists(assignee):
+            continue
+        from hermes_cli.kanban_db_dispatch_skills import unspawnable_skill_pins
+        if unspawnable_skill_pins(conn, row["id"], assignee) is not None:
+            # Mirror the ready-lane skills gate: a row this tick would refuse must not
+            # withhold ready-lane capacity by pinning the reservation.
             continue
         if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
             continue
