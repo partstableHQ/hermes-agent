@@ -436,8 +436,11 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         turn-lease renewal needs until it does. After a receipt timeout, a redial that fails with a
         refused, reset or missing socket, a timeout, a closed connection or a discovery that finds no
         ready owner (discovery reports its own permission and trust failures that way too) is treated
-        as the same stall and retried after a short pause while the window allows. An owner refusal,
-        a PermissionError or TLS error raised by the redial itself, and any other error are final.
+        as the same stall and retried after a short pause while the window allows. A first attempt
+        whose discovery finds no ready owner is retried the same way: discovery sends no bytes, so
+        a redial cannot double-apply, and an owner whose loop is stalled under load answers the probe
+        late rather than never. An owner refusal, a PermissionError or TLS error raised by the redial
+        itself, and any other error are final.
         """
         started, slowest = time.monotonic(), None  # slowest: the longest attempt the owner left unanswered
         while True:
@@ -447,6 +450,8 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             except Exception as exc:  # health: allow BLE001 -- re-raised unless it is the owner's silence
                 if isinstance(exc, WorkerReceiptTimeout):
                     slowest = max(slowest or 0.0, time.monotonic() - attempt)
+                elif slowest is None and isinstance(exc, WorkerOwnerUnavailable):
+                    slowest = 0.0  # discovery sent nothing, so a first-attempt stall redials too
                 elif slowest is None or not self._owner_unreachable(exc):
                     raise
                 remaining = RECEIPT_RECOVERY_S - (time.monotonic() - started)

@@ -127,3 +127,44 @@ def test_resends_stop_at_the_window_or_the_owners_answer(tmp_path, monkeypatch, 
             store.append_messages_batch('s', [{'role': 'user', 'content': 'later'}])  # still sticky
     finally:
         store._outbox_owner.close()
+
+
+@pytest.mark.parametrize('unavailable, sends, elapsed, failure', [
+    # The owner's loop answers discovery again after two stalled probes: the entry is sent once.
+    (2, 3, 12.0, None),
+    # Discovery never finds a ready owner: each 5 s probe pauses 1 s until the window is spent.
+    (None, 30, 180.0, 'owner_unavailable'),
+])
+def test_a_first_attempt_owner_unavailable_redials_within_the_window(tmp_path, monkeypatch, unavailable,
+                                                                    sends, elapsed, failure):
+    """Discovery failing before any byte is sent (a stalled owner loop under load) is a stall, not a
+    refusal: before, the very first one latched the store and the worker died with 'Kanban owner
+    refused' (t_611f7177)."""
+    clock = SimpleNamespace(now=1000.0)
+
+    def sleep(seconds):
+        clock.now += seconds
+    monkeypatch.setattr(session_store, 'time', SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    calls = []
+
+    def rpc(method, **params):
+        calls.append(params['sequence'])
+        if unavailable is None or len(calls) <= unavailable:
+            clock.now += 5.0  # discovery's own timeout
+            raise _owner_unavailable()
+        return {'count': 1, 'annotations': [{}], 'value': True}
+
+    store = RuntimeSessionStore(rpc, SCOPE, tmp_path / 'private')
+    try:
+        if failure is None:
+            assert store.append_messages_batch('s', [{'role': 'user', 'content': 'hi'}]) == 1
+            assert store.failure is None
+            assert store.journal['pending'] == []
+        else:
+            with pytest.raises(session_store.WorkerOwnerUnavailable):
+                store.append_messages_batch('s', [{'role': 'user', 'content': 'hi'}])
+            assert store.failure == failure
+            assert len(store.journal['pending']) == 1
+        assert (calls, clock.now - 1000.0) == ([1] * sends, elapsed)
+    finally:
+        store._outbox_owner.close()
