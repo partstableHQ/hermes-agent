@@ -85,6 +85,10 @@ class WorkerOwnerUnavailable(WorkerPersistenceError):
     """Gateway discovery failed before a worker RPC request was sent."""
 
 
+class WorkerOwnerStalled(WorkerOwnerUnavailable):
+    """Discovery's control probe timed out: an owner holds the socket but its loop did not answer."""
+
+
 class WorkerReceiptTimeout(TimeoutError):
     """The owner did not answer a sent request within its receipt wait: its outcome is unknown.
 
@@ -190,7 +194,8 @@ class WorkerRPC:
         if discovery.state == 'ready' and discovery.endpoint is not None:
             self.endpoint = discovery.endpoint
         elif discovery.state != 'draining' or self.endpoint is None:
-            raise WorkerOwnerUnavailable('owner_unavailable')
+            stalled = discovery.reason_code == 'control_timeout'  # a live owner whose loop did not answer
+            raise (WorkerOwnerStalled if stalled else WorkerOwnerUnavailable)('owner_unavailable')
         from hermes_cli.gateway_runtime import control_home_for
         endpoint = self.endpoint
         descriptor = query_identify(control_home_for(self.home, endpoint), timeout=5)
@@ -436,8 +441,11 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         turn-lease renewal needs until it does. After a receipt timeout, a redial that fails with a
         refused, reset or missing socket, a timeout, a closed connection or a discovery that finds no
         ready owner (discovery reports its own permission and trust failures that way too) is treated
-        as the same stall and retried after a short pause while the window allows. An owner refusal,
-        a PermissionError or TLS error raised by the redial itself, and any other error are final.
+        as the same stall and retried after a short pause while the window allows. A first attempt
+        whose discovery probe times out against a live owner (its loop stalled under load) is retried
+        the same way: discovery sends no bytes, so a redial cannot double-apply. A first attempt that
+        finds no owner at all, an owner refusal, a PermissionError or TLS error raised by the redial
+        itself, and any other error are final.
         """
         started, slowest = time.monotonic(), None  # slowest: the longest attempt the owner left unanswered
         while True:
@@ -447,6 +455,8 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             except Exception as exc:  # health: allow BLE001 -- re-raised unless it is the owner's silence
                 if isinstance(exc, WorkerReceiptTimeout):
                     slowest = max(slowest or 0.0, time.monotonic() - attempt)
+                elif slowest is None and isinstance(exc, WorkerOwnerStalled):
+                    slowest = 0.0  # discovery sent nothing, so a first-attempt stall redials too
                 elif slowest is None or not self._owner_unreachable(exc):
                     raise
                 remaining = RECEIPT_RECOVERY_S - (time.monotonic() - started)

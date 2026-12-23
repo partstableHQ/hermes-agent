@@ -306,11 +306,12 @@ def test_stale_claim_extend_live_worker_does_not_count_failure(
 
 
 # ---------------------------------------------------------------------------
-# Rate-limit requeue: a worker that bails on a provider quota wall must be
-# released back to ``ready`` WITHOUT counting a failure, so a long (e.g.
-# 5-hour) quota window can't trip the circuit breaker and permanently block
-# the card. The respawn guard then defers it on a cooldown until quota
-# returns. Regression coverage for the kanban-rate-limit-failure report.
+# Provider-refusal exits (``KANBAN_RATE_LIMIT_EXIT_CODE``): since the CEO
+# reset 2026-12-20 a refusal (zai 1302/429) is a FAILURE — a refusal storm
+# burns the breaker (``kanban.failure_limit``, default 2) instead of
+# requeuing forever against a capped provider; below the limit the card
+# still requeues to ``ready``. The neutral-requeue contract the predecessor
+# of this test pinned was reversed by the same reset (QC B1, PR #16 r1).
 # ---------------------------------------------------------------------------
 
 
@@ -319,14 +320,13 @@ def _exited_status(code: int) -> int:
     return code << 8
 
 
-
-
-def test_rate_limit_exit_requeues_without_counting_failure(
+def test_provider_refusal_exit_requeues_then_breaker_trips(
     kanban_home, monkeypatch,
 ):
-    """A rate-limit sentinel exit releases the task to ``ready`` and leaves
-    ``consecutive_failures`` untouched — the breaker must never trip on a
-    transient throttle, even across many quota-wall hits."""
+    """A rate-limit exit books a ``crashed`` run with ``provider_refusal``
+    metadata and counts against the breaker: hit 1 requeues to ``ready``
+    with ``consecutive_failures == 1`` (requeue intact), hit 2 trips at
+    ``DEFAULT_FAILURE_LIMIT`` (2) → ``blocked`` + ``gave_up``."""
     import hermes_cli.kanban_db as _kb
     from hermes_cli import kanban_db_dispatch as _kbd
 
@@ -337,51 +337,50 @@ def test_rate_limit_exit_requeues_without_counting_failure(
         host = _kb._claimer_id().split(":", 1)[0]
         tid = kb.create_task(conn, title="rl", assignee="a")
 
-        # Simulate FAR more quota-wall hits than DEFAULT_FAILURE_LIMIT (2).
-        # If any of these counted as a failure the task would be blocked.
-        for i in range(6):
+        def refusal_hit(i: int) -> list:
             pid = 70000 + i
-            # Claim to open a real run (so detect_crashed_workers can close
-            # it with a rate_limited outcome), then point the claim at this
-            # host + a dead pid so the crash path acts on it.
+            # Claim to open a real run (closed by the refused-exit outcome),
+            # then point the claim at this host + a dead pid so the crash
+            # path acts on it.
             kb.claim_task(conn, tid, claimer=f"{host}:w{i}")
             conn.execute(
-                "UPDATE tasks SET worker_pid=?, consecutive_failures=? "
-                "WHERE id=?",
-                (pid, 0, tid),
+                "UPDATE tasks SET worker_pid=? WHERE id=?", (pid, tid),
             )
             conn.commit()
             _kbd._record_worker_exit(
                 pid, _exited_status(_kb.KANBAN_RATE_LIMIT_EXIT_CODE)
             )
+            return kbd.detect_crashed_workers(conn)
 
-            crashed = kbd.detect_crashed_workers(conn)
-            # Rate-limited requeues are NOT crashes.
-            assert tid not in crashed
-            rl = getattr(_kbd.detect_crashed_workers, "_last_rate_limited", [])
-            assert tid in rl
-
-            task = kb.get_task(conn, tid)
-            assert task.status == "ready", (
-                f"hit {i}: should requeue ready, got {task.status}"
-            )
-            assert task.consecutive_failures == 0, (
-                f"hit {i}: rate-limit must not count a failure, "
-                f"got {task.consecutive_failures}"
-            )
-
-        # Last failure error stamped so the respawn guard recognizes the
-        # quota wall.
+        # Hit 1: the requeue path survives the refusal-as-failure flip, but
+        # the refusal now COUNTS as a failure.
+        crashed = refusal_hit(0)
+        assert tid in crashed  # booked as a crash now, not a neutral requeue
+        assert tid not in getattr(_kbd.detect_crashed_workers, "_last_rate_limited", [])
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert task.status == "ready", "below the limit the card must still requeue"
+        assert task.consecutive_failures == 1, "a provider refusal counts as a failure"
         assert task.last_failure_error and "rate-limited" in task.last_failure_error
 
-        # A ``rate_limited`` run outcome was recorded (not ``crashed``).
-        outcomes = [
-            r["outcome"] for r in conn.execute(
-                "SELECT outcome FROM task_runs WHERE task_id=?", (tid,),
-            ).fetchall()
-        ]
-        assert "rate_limited" in outcomes
-        assert "crashed" not in outcomes
+        runs = conn.execute("SELECT outcome, metadata FROM task_runs WHERE task_id=?", (tid,)).fetchall()
+        assert [r["outcome"] for r in runs] == ["crashed"], (
+            f"refusal must book a crashed run, got {[r['outcome'] for r in runs]}"
+        )
+        assert json.loads(runs[0]["metadata"]).get("provider_refusal") is True
+
+        # Hit 2: breaker trips at DEFAULT_FAILURE_LIMIT (2) — sticky park.
+        crashed = refusal_hit(1)
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert task.status == "blocked"
+        assert task.consecutive_failures == 2
+        assert tid in crashed
+        assert tid in getattr(_kbd.detect_crashed_workers, "_last_auto_blocked", [])
+        gave_up = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='gave_up'", (tid,),
+        ).fetchone()
+        assert gave_up is not None
 
 
 @pytest.mark.parametrize("lane", ["ready", "review"])

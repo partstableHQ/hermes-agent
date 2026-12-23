@@ -43,6 +43,28 @@ _SYSTEMD_RUN_NO_EXPAND = True
 _MIN_WORKER_MEMORY_MAX_BYTES = 64 * 1024 * 1024
 _DEFAULT_WORKER_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
 _WORKER_MEMORY_MAX_CAP_BYTES = 4 * 1024 * 1024 * 1024
+# CPU ceiling/weight for worker scopes (t_b33114ed). Without them a scope gets cpu.max=max at the
+# default cpu.weight=100: one build storm (tsc/vitest/go build) can take the whole host, and nothing
+# keeps the persistent owner gateways (CPUWeight=700 via the t_51a8dfb3 drop-ins) ahead of it.
+# 400% bounds one worker scope; 300 keeps it below the gateways' weight.
+_WORKER_SCOPE_CPU_QUOTA_ENV = "HERMES_WORKER_SCOPE_CPU_QUOTA_PCT"
+_WORKER_SCOPE_CPU_WEIGHT_ENV = "HERMES_WORKER_SCOPE_CPU_WEIGHT"
+_DEFAULT_WORKER_SCOPE_CPU_QUOTA_PCT = 400
+_DEFAULT_WORKER_SCOPE_CPU_WEIGHT = 300
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    """A positive integer override, else *default*: systemd refuses a zero/negative CPU property."""
+    override = os.getenv(name, "").strip()
+    return int(override) if override.isdigit() and int(override) > 0 else default
+
+
+def worker_scope_cpu_quota_pct() -> int:
+    return _positive_int_env(_WORKER_SCOPE_CPU_QUOTA_ENV, _DEFAULT_WORKER_SCOPE_CPU_QUOTA_PCT)
+
+
+def worker_scope_cpu_weight() -> int:
+    return _positive_int_env(_WORKER_SCOPE_CPU_WEIGHT_ENV, _DEFAULT_WORKER_SCOPE_CPU_WEIGHT)
 
 
 def _worker_memory_max_bytes() -> int:
@@ -104,9 +126,12 @@ def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: boo
     ``--collect`` self-cleans the scope after exit; ``--unit`` names it for systemctl.
     No ``OOMPolicy=``: transient scopes reject it on systemd <253 (#102486).
     ``--expand-environment=no`` keeps the command byte-identical (#132385).
-    ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands)."""
+    ``memory_max=False`` keeps the separate cgroup but no worker caps (foreground commands).
+    Worker caps are ``MemoryMax`` plus ``CPUQuota``/``CPUWeight`` (t_b33114ed)."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
-    limit = ["--property", f"MemoryMax={_worker_memory_max_bytes()}"] if memory_max else []
+    limit = ["--property", f"MemoryMax={_worker_memory_max_bytes()}",
+             "--property", f"CPUQuota={worker_scope_cpu_quota_pct()}%",
+             "--property", f"CPUWeight={worker_scope_cpu_weight()}"] if memory_max else []
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
         "--property", "MemoryAccounting=yes", *limit,
