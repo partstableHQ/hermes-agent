@@ -129,17 +129,23 @@ def test_resends_stop_at_the_window_or_the_owners_answer(tmp_path, monkeypatch, 
         store._outbox_owner.close()
 
 
-@pytest.mark.parametrize('unavailable, sends, elapsed, failure', [
+def _owner_stalled():
+    return session_store.WorkerOwnerStalled('owner_unavailable')
+
+
+@pytest.mark.parametrize('first_failure, unavailable, sends, elapsed, failure', [
     # The owner's loop answers discovery again after two stalled probes: the entry is sent once.
-    (2, 3, 12.0, None),
-    # Discovery never finds a ready owner: each 5 s probe pauses 1 s until the window is spent.
-    (None, 30, 180.0, 'owner_unavailable'),
+    (_owner_stalled, 2, 3, 12.0, None),
+    # Discovery's probe keeps timing out: each 5 s probe pauses 1 s until the window is spent.
+    (_owner_stalled, None, 30, 180.0, 'owner_unavailable'),
+    # No owner at all (stopped or killed): the first failure stands, as before.
+    (_owner_unavailable, None, 1, 5.0, 'owner_unavailable'),
 ])
-def test_a_first_attempt_owner_unavailable_redials_within_the_window(tmp_path, monkeypatch, unavailable,
-                                                                    sends, elapsed, failure):
-    """Discovery failing before any byte is sent (a stalled owner loop under load) is a stall, not a
-    refusal: before, the very first one latched the store and the worker died with 'Kanban owner
-    refused' (t_611f7177)."""
+def test_a_first_attempt_stalled_discovery_redials_within_the_window(tmp_path, monkeypatch, first_failure,
+                                                                     unavailable, sends, elapsed, failure):
+    """A discovery probe that times out before any byte is sent (a stalled owner loop under load) is a
+    stall, not a refusal: before, the very first one latched the store and the worker died with
+    'Kanban owner refused' (t_611f7177). A missing owner still fails fast."""
     clock = SimpleNamespace(now=1000.0)
 
     def sleep(seconds):
@@ -151,7 +157,7 @@ def test_a_first_attempt_owner_unavailable_redials_within_the_window(tmp_path, m
         calls.append(params['sequence'])
         if unavailable is None or len(calls) <= unavailable:
             clock.now += 5.0  # discovery's own timeout
-            raise _owner_unavailable()
+            raise first_failure()
         return {'count': 1, 'annotations': [{}], 'value': True}
 
     store = RuntimeSessionStore(rpc, SCOPE, tmp_path / 'private')
@@ -168,3 +174,20 @@ def test_a_first_attempt_owner_unavailable_redials_within_the_window(tmp_path, m
         assert (calls, clock.now - 1000.0) == ([1] * sends, elapsed)
     finally:
         store._outbox_owner.close()
+
+
+@pytest.mark.parametrize('discovery, raised', [
+    (SimpleNamespace(state='inaccessible', reason_code='control_timeout', endpoint=None), 'WorkerOwnerStalled'),
+    (SimpleNamespace(state='stopped', reason_code=None, endpoint=None), 'WorkerOwnerUnavailable'),
+])
+def test_discovery_names_a_stalled_owner_apart_from_a_missing_one(tmp_path, monkeypatch, discovery, raised):
+    from hermes_cli import gateway_runtime
+    monkeypatch.setattr(gateway_runtime, 'discover_gateway_endpoint', lambda home, timeout: discovery)
+    rpc = WorkerRPC(tmp_path)
+    try:
+        with pytest.raises(session_store.WorkerOwnerUnavailable) as caught:
+            rpc('worker.persist', **SCOPE, sequence=1)
+        assert type(caught.value).__name__ == raised
+        assert str(caught.value) == 'owner_unavailable'
+    finally:
+        rpc.close()
