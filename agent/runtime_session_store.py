@@ -193,10 +193,9 @@ class WorkerRPC:
         discovery = discover_gateway_endpoint(self.home, timeout=5)
         if discovery.state == 'ready' and discovery.endpoint is not None:
             self.endpoint = discovery.endpoint
-        elif discovery.reason_code == 'control_timeout':
-            raise WorkerOwnerStalled('owner_unavailable')
         elif discovery.state != 'draining' or self.endpoint is None:
-            raise WorkerOwnerUnavailable('owner_unavailable')
+            stalled = discovery.reason_code == 'control_timeout'  # a live owner whose loop did not answer
+            raise (WorkerOwnerStalled if stalled else WorkerOwnerUnavailable)('owner_unavailable')
         from hermes_cli.gateway_runtime import control_home_for
         endpoint = self.endpoint
         descriptor = query_identify(control_home_for(self.home, endpoint), timeout=5)
