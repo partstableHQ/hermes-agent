@@ -117,6 +117,7 @@ def _resolve_auto_decompose_block_loop_grace_seconds(load_config: Callable[[], A
     try:
         cfg = load_config()
     except Exception:
+        logger.warning("kanban auto-decompose: config read failed; keeping the 900s block-loop grace", exc_info=True)
         return 900
     kcfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
     try:
