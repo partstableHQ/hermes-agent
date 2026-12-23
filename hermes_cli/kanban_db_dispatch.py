@@ -131,35 +131,17 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
-
-
-def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
-    """One line naming why the tick(s) held ready work back, or ``""``.
-
-    ``active_pr=1, recent_success=2, rate_limited=1, skipped_locked=1,
-    memory_pressure=critical`` — the respawn-guard reasons counted per task
-    plus the tick-level holds. Feeds the "dispatcher stuck" warnings of the
-    CLI daemon and the embedded gateway dispatcher, which otherwise report a
-    bare zero-spawn count while ``hermes kanban tail`` is the only place the
-    guard reason is written (#111910).
-    """
-    counts: dict[str, int] = {}
-    pressure: Optional[str] = None
-    for res in results:
-        if res is None:
-            continue
-        for _task_id, reason in res.respawn_guarded:
-            counts[reason] = counts.get(reason, 0) + 1
-        if res.rate_limited:
-            counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
-        if res.skipped_locked:
-            counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
-        if res.memory_pressure:
-            pressure = res.memory_pressure
-    parts = [f"{k}={v}" for k, v in sorted(counts.items())]
-    if pressure:
-        parts.append(f"memory_pressure={pressure}")
-    return ", ".join(parts)
+    capacity_hold: Optional[str] = None
+    """Reason summary while the Sentinel capacity hold is ACTIVE (e.g.
+    ``source=hold_file: disk 91% >= 85%``): only ``priority >= 80`` rows are
+    admitted this tick; everything below is deferred and stays ``ready``."""
+    capacity_guard_stale: bool = False
+    """The capacity guard stopped refreshing ``dispatch-hold.json`` (>15 min
+    stale, missing, or invalid): the tick ran after fallback evaluation and the
+    box watchdog raises ``CapacityGuardStale`` (severity=high)."""
+    capacity_hold_deferred: list[str] = field(default_factory=list)
+    """Task ids deferred by the capacity hold this tick (below the priority
+    admission floor). Queued — never failed, blocked or re-ordered."""
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -1984,7 +1966,7 @@ def _tick_spawn_budget(
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, priority FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -1996,6 +1978,7 @@ def _any_spawnable_review(
     *,
     per_profile_cap: Optional[int] = None,
     per_profile_running: Optional[dict[str, int]] = None,
+    min_priority: int = 0,
 ) -> bool:
     """Mirror review dispatch gates before reserving ready-lane capacity.
 
@@ -2011,8 +1994,8 @@ def _any_spawnable_review(
     running = per_profile_running or {}
     for row in review_rows:
         assignee = row["assignee"]
-        if not assignee:
-            continue
+        if not assignee or (row["priority"] or 0) < min_priority:
+            continue  # unassigned, or deferred by the capacity hold this tick
         if profile_exists is not None and not profile_exists(assignee):
             continue
         from hermes_cli.kanban_db_dispatch_skills import unspawnable_skill_pins
@@ -2076,6 +2059,7 @@ def _dispatch_once_locked(
     if not may_spawn:
         return result
 
+    hold = _capacity_hold_for_tick(result)  # t_f637778f: P80+ only while held
     ready_rows = _lane_rows(conn, "ready")
     # Review rows are enumerated up front so the budget split can see whether
     # review work exists at all.
@@ -2112,6 +2096,7 @@ def _dispatch_once_locked(
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
         conn, review_rows,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        min_priority=CAPACITY_HOLD_MIN_PRIORITY if hold.held else 0,
     ):
         ready_budget = max(spawn_budget - 1, 0)
     lane_kwargs: dict[str, Any] = dict(
@@ -2125,6 +2110,9 @@ def _dispatch_once_locked(
     for row in ready_rows:
         if ready_budget is not None and spawned >= ready_budget:
             break
+        if hold.held and (row["priority"] or 0) < CAPACITY_HOLD_MIN_PRIORITY:
+            result.capacity_hold_deferred.append(row["id"])
+            continue
         row_assignee = row["assignee"]
         if not row_assignee:
             row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)
@@ -2140,6 +2128,9 @@ def _dispatch_once_locked(
     for row in review_rows:
         if spawn_budget is not None and spawned >= spawn_budget:
             break
+        if hold.held and (row["priority"] or 0) < CAPACITY_HOLD_MIN_PRIORITY:
+            result.capacity_hold_deferred.append(row["id"])
+            continue
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
             continue
@@ -2635,3 +2626,8 @@ from hermes_cli.kanban_db_dispatch_worker_output import (
 # ``_kb`` import, so this binds even while ``kanban_db`` is mid-import, and it
 # keeps ``kanban_db_dispatch.check_respawn_guard`` patchable for tests.
 from hermes_cli.kanban_db_respawn_guard import check_respawn_guard
+# Capacity hold (t_f637778f) lives in its own module; re-exported here so
+# callers keep reading ``kanban_db_dispatch.describe_suppression``.
+from hermes_cli.kanban_db_capacity_hold import CAPACITY_HOLD_MIN_PRIORITY
+from hermes_cli.kanban_db_capacity_hold import capacity_hold_for_tick as _capacity_hold_for_tick
+from hermes_cli.kanban_db_capacity_hold import describe_suppression

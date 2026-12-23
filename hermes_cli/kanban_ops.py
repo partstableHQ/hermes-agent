@@ -126,6 +126,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "rate_limited": res.rate_limited,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
+            "capacity_hold": res.capacity_hold,
+            "capacity_guard_stale": res.capacity_guard_stale,
+            "capacity_hold_deferred": res.capacity_hold_deferred,
         }, ascii=True)
         return 0
     print(f"Reclaimed:    {res.reclaimed}")
@@ -172,6 +175,16 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print("Skipped: another dispatcher holds this board's lock (no writes this tick)")
     if res.memory_pressure:
         print(f"Memory pressure {res.memory_pressure}: new workers restricted this tick")
+    if res.capacity_hold:
+        print(
+            f"Capacity hold ACTIVE ({res.capacity_hold}): "
+            f"{len(res.capacity_hold_deferred)} below p80 deferred this tick"
+        )
+    if res.capacity_guard_stale:
+        print(
+            "Capacity guard stale: dispatch-hold.json not refreshing — "
+            "check sentinel-capacity-guard schedule"
+        )
     return 0
 
 
