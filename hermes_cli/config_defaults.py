@@ -1881,9 +1881,9 @@ DEFAULT_CONFIG = {
         # Auto-run the decomposer on Triage tasks every tick. False = manual via `hermes kanban
         # decompose <id>` or the dashboard's Decompose button.
         "auto_decompose": True,
-        # Max triage tasks decomposed per tick, bounding the aux-LLM burst from a bulk load. Excess
-        # defers to the next tick.
+        # Max triage tasks decomposed per tick (bounds the aux-LLM burst); excess waits a tick.
         "auto_decompose_per_tick": 3,
+        "auto_decompose_block_loop_grace_seconds": 900,  # see the kanban docs; 0 = off
         # Running tasks with no heartbeat (last_heartbeat_at) for this many seconds are reclaimed to
         # ready on the next tick; a still-running local worker is terminated first. 0 = off.
         "dispatch_stale_timeout_seconds": 14400,

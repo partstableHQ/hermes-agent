@@ -500,6 +500,11 @@
     "kind": "bare_which"
   },
   {
+    "path": "hermes_cli/gateway_runtime_start.py",
+    "symbol": "lane_gateway_scope_spawn",
+    "kind": "bare_which"
+  },
+  {
     "path": "gateway/systemd_scope.py",
     "symbol": "_stop_systemd_unit",
     "kind": "bare_which"

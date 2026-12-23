@@ -50,12 +50,12 @@ def _dead_worker_with_log(conn, tid: str, pid: int, rc: int) -> None:
 
 @pytest.mark.parametrize(
     "rc, event, failure_counted",
-    [(0, "protocol_violation", False), (kb.KANBAN_RATE_LIMIT_EXIT_CODE, "rate_limited", False)],
+    [(0, "protocol_violation", False), (kb.KANBAN_RATE_LIMIT_EXIT_CODE, "crashed", True)],
 )
 def test_fresh_process_sweep_books_the_logged_exit_code(kanban_home, rc, event, failure_counted):
     """Empty reap registry + exit trailer in the log: a clean exit is the protocol violation
-    (marker, streak, no unified-budget hit) and a 75 is a rate-limit requeue — not a bare
-    ``pid N not alive`` crash that counts a failure."""
+    (marker, streak, no unified-budget hit) and a 75 is a provider refusal booked as a
+    counted ``crashed`` failure — never a bare ``pid N not alive`` crash."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="t", assignee="a")
         _dead_worker_with_log(conn, tid, 70001, rc)
@@ -80,7 +80,8 @@ def test_fresh_process_sweep_books_the_logged_exit_code(kanban_home, rc, event, 
             assert kbd._protocol_violation_streak(conn, tid) == 1
             assert KANBAN_WORKER_EXIT_TRAILER not in (run["error"] or "")
         else:
-            assert run["outcome"] == "rate_limited"
+            assert run["outcome"] == "crashed"
+            assert kb._json_dict(run["metadata"]).get("provider_refusal") is True
 
 
 def test_violation_budget_trip_holds_until_operator_unblock(kanban_home):
