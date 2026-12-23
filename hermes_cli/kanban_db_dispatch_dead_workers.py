@@ -29,6 +29,12 @@ class _DeadWorker:
     event_payload: dict
     protocol_violation: bool = False
     rate_limited: bool = False
+    """Rollback-tolerant: nothing sets this since the 2026-12-20
+    refusal-as-failure flip (refusals book as ``crashed``); kept wired so the
+    documented undo (neutral requeue) needs no code changes. The downstream
+    plumbing it feeds — ``sweep.rate_limited``/``_last_rate_limited``/
+    ``DispatchResult.rate_limited``, the suppression counter and the ops JSON
+    ``rate_limited`` field — stays shape-stable, permanently empty."""
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
@@ -38,8 +44,9 @@ class _DeadWorker:
 
     @property
     def run_outcome(self) -> str:
-        # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
+        # Rollback-tolerant (see ``rate_limited``): the ``rate_limited`` branch
+        # is dead since the 2026-12-20 refusal-as-failure flip — refusals
+        # record as ``crashed``.
         return "rate_limited" if self.rate_limited else "crashed"
 
 
@@ -115,14 +122,16 @@ def _classify_dead_worker_exit(
             protocol_violation=True,
         )
     if kind == "rate_limited":
-        # Quota wall — NOT a task failure. Release to the source phase and do
-        # NOT count a failure so a long quota window can't trip the breaker.
+        # CEO reset 2026-12-20: a provider refusal (zai 1302/429) is a FAILURE.
+        # No neutral requeue and no 300s rate-limit cooldown: the run records
+        # as a crash, the card's consecutive_failures increments, and the
+        # breaker stops the card after kanban.failure_limit (2).
+        # Undo: restore kanban_db_dispatch.py.bak-20261220-* (neutral requeue).
         return _DeadWorker(
             kind, code,
-            f"pid {pid} exited rate-limited (quota wall) — requeued without counting a failure",
-            "rate_limited",
-            {"pid": pid, "claimer": claimer, "exit_code": code},
-            rate_limited=True,
+            f"pid {pid} exited rate-limited (quota wall, exit {code}) — provider refusal counts as a failure (CEO reset 2026-12-20)",
+            "crashed",
+            {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "provider_refusal": True},
         )
     if kind == "terminal_provider":
         # The worker classified its own provider failure as unhealable (credential

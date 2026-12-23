@@ -38,8 +38,11 @@ def _dead_pid() -> int:
     return proc.pid
 
 
-@pytest.mark.parametrize("bound_claim, expected", [("own", "rate_limited"), ("foreign", "crashed")])
-def test_managed_exit_75_requeues_rate_limited_not_crashed(conn, bound_claim, expected):
+@pytest.mark.parametrize("bound_claim, expected", [("own", "crashed"), ("foreign", "crashed")])
+def test_managed_exit_75_books_a_counted_crash(conn, bound_claim, expected):
+    """A provider refusal (exit 75) is a failure: whether the bound claim is the
+    run's own or a foreign one, the run records ``crashed`` and the card's
+    failure counter advances; nothing is requeued as a neutral rate limit."""
     host = kb._claimer_id().split(":", 1)[0]
     tid = kb.create_task(conn, title="managed", assignee="w")
     task = kb.claim_task(conn, tid, claimer=f"{host}:owner")
@@ -60,3 +63,4 @@ def test_managed_exit_75_requeues_rate_limited_not_crashed(conn, bound_claim, ex
     assert outcome == expected
     assert (tid in kbd.detect_crashed_workers._last_rate_limited) is (expected == "rate_limited")
     assert (tid in crashed) is (expected == "crashed")
+    assert kb.get_task(conn, tid).consecutive_failures == 1

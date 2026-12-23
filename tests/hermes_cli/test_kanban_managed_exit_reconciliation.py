@@ -14,13 +14,13 @@ from hermes_cli.kanban_db_dispatch_dead_workers import _classify_dead_worker
     [
         (0, ("unknown", None), None, "protocol_violation", False, False),
         (kb.KANBAN_RATE_LIMIT_EXIT_CODE, ("nonzero_exit", 1), None,
-         "rate_limited", True, False),
+         "crashed", False, False),
         (kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE, ("unknown", None), None,
          "crashed", False, True),
         (3, ("unknown", None), None, "crashed", False, False),
         (None, ("nonzero_exit", 3), None, "crashed", False, False),
         (None, ("unknown", None), kb.KANBAN_RATE_LIMIT_EXIT_CODE,
-         "rate_limited", True, False),
+         "crashed", False, False),
     ],
 )
 def test_dead_worker_classification_accepts_managed_and_legacy_results(
@@ -39,7 +39,9 @@ def test_dead_worker_classification_accepts_managed_and_legacy_results(
     assert result.terminal_provider is terminal_provider
     expected_code = receipt if receipt is not None else reaped[1] if reaped[1] is not None else logged
     assert result.event_payload["exit_code"] == expected_code
-    if rate_limited:
-        assert "worker_output" not in result.event_payload
-    else:
-        assert result.event_payload["worker_output"] == "worker detail"
+    # A provider refusal (exit 75) books as a crashed failure, not a neutral
+    # requeue, and keeps the worker's own output so the board shows why.
+    assert result.event_payload["worker_output"] == "worker detail"
+    assert result.event_payload.get("provider_refusal", False) is (
+        expected_code == kb.KANBAN_RATE_LIMIT_EXIT_CODE
+    )

@@ -1,5 +1,6 @@
-"""A rate-limited implementer run must stay a neutral, once-billed requeue — and must not strand the
-card's later review handoff (#119070 — the stale ``last_failure_error`` stamp
+"""A rate-limited implementer run is a counted, once-billed provider refusal (CEO reset 2026-12-20,
+hard rule 16) that still requeues below the failure limit — and must not strand the card's later
+review handoff (#119070 — the stale ``last_failure_error`` stamp
 used to park the review spawn as ``blocker_auth``; the guard now judges the
 latest run's own ``error``).
 
@@ -12,8 +13,9 @@ review lane preloads that skill into the worker it spawns, so only a reviewer's 
 Flow under test (``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS=0``, ``agent.api_max_retries: 1``):
 
 1. tick: implementer spawned; the provider answers HTTP 429; the worker exits 75.
-2. tick: the dead worker is reaped as ``rate_limited`` (no failure tick) and respawned; the retry
-   calls ``kanban_request_review`` -> the card moves to ``review``.
+2. tick: the dead worker is reaped as a ``crashed`` run with ``provider_refusal`` metadata
+   (``consecutive_failures`` 1, under the limit of 2) and respawned; the retry calls
+   ``kanban_request_review`` -> the card moves to ``review``.
 3. tick: the review lane must spawn the reviewer, which approves (``kanban_complete``) -> ``done``.
 
 Verdicts come from ``kanban.db`` rows (tasks / task_runs / task_events), the dispatcher's JSON tick
@@ -178,21 +180,28 @@ def rate_limited_flow(tmp_path_factory: pytest.TempPathFactory) -> Flow:
 # tests -------------------------------------------------------------------------------------------
 
 
-def test_rate_limited_attempt_is_billed_once_and_requeued_without_a_failure(rate_limited_flow: Flow) -> None:
+def test_rate_limited_attempt_is_billed_once_and_counted_as_one_failure(rate_limited_flow: Flow) -> None:
     f = rate_limited_flow
     b, tid, diag = f.board, f.tid, f.diag()
     runs = b.runs(tid)
     assert len(runs) >= 2, diag
-    # Billing contract of the 429 attempt: booked neutral, never counted against the breaker.
-    assert runs[0]["outcome"] == "rate_limited", diag
+    # Billing contract of the 429 attempt (CEO hard rule 16): a provider refusal books as a crashed
+    # run tagged ``provider_refusal`` and counts ONE failure — below the limit, so it still requeues.
+    assert runs[0]["outcome"] == "crashed", diag
+    assert json.loads(runs[0]["metadata"] or "{}").get("provider_refusal") is True, diag
     assert runs[1]["outcome"] == "review_requested", diag
-    rl_events = b.events(tid, "rate_limited")
-    assert len(rl_events) == 1 and rl_events[0]["payload"]["exit_code"] == RATE_LIMIT_EXIT_CODE, diag
-    assert rl_events[0]["run_id"] == runs[0]["id"], diag
-    assert all(t["consecutive_failures"] == 0 for t in f.ticks), diag
-    assert b.task(tid)["consecutive_failures"] == 0, diag
-    for kind in ("crashed", "gave_up", "blocked", "protocol_violation"):
-        assert not b.events(tid, kind), f"{kind} event on a rate-limited card\n{diag}"
+    crash_events = b.events(tid, "crashed")
+    assert len(crash_events) == 1 and crash_events[0]["payload"]["exit_code"] == RATE_LIMIT_EXIT_CODE, diag
+    assert crash_events[0]["payload"].get("provider_refusal") is True, diag
+    assert crash_events[0]["run_id"] == runs[0]["id"], diag
+    assert not b.events(tid, "rate_limited"), diag
+    # Tick 1 snapshots before the reap (the dead worker is reaped on tick 2). Tick 2 books the refusal
+    # as ONE failure and it stays 1 through the handoff into ``review``; only the reviewer's approved
+    # completion on tick 3 clears it.
+    assert [t["consecutive_failures"] for t in f.ticks] == [0, 1, 0], diag
+    assert [t["status"] for t in f.ticks] == ["running", "review", "done"], diag
+    for kind in ("gave_up", "blocked", "protocol_violation"):
+        assert not b.events(tid, kind), f"{kind} event on a once-refused card\n{diag}"
     # Cooldown is 0: the reap and the respawn happen on the SAME tick right after the 429 worker died.
     assert [t["spawned"] for t in f.ticks[:2]] == [1, 1], diag
     # Provider-side billing: the 429 attempt is ONE request (api_max_retries: 1, no retry loop and
@@ -222,14 +231,14 @@ def test_rate_limited_then_review_handoff_reaches_the_reviewer(rate_limited_flow
     f = rate_limited_flow
     b, tid, diag = f.board, f.tid, f.diag()
     # Precondition (harness, stays red if broken): the card really got to the review lane via a
-    # rate-limited run followed by a successful handoff.
-    assert f.run_outcomes()[:2] == ["rate_limited", "review_requested"], diag
+    # provider-refused (crashed) run followed by a successful handoff.
+    assert f.run_outcomes()[:2] == ["crashed", "review_requested"], diag
     reviewers = f.model.by_role("review")
     guarded = [g for t in f.ticks for g in t["guarded"]]
     assert reviewers and b.task(tid)["status"] == "done", diag
     # Once fixed, the whole contract must hold, not just "something spawned".
-    assert f.run_outcomes() == ["rate_limited", "review_requested", "completed"], diag
+    assert f.run_outcomes() == ["crashed", "review_requested", "completed"], diag
     # The reviewer starts on the tick right after the handoff (cooldown 0), billed one tool turn.
     assert [a.tick for a in reviewers] == [3] and one_terminal_turn(reviewers[0], "kanban_complete"), diag
     assert "blocker_auth" not in guarded, diag
-    assert not b.events(tid, "gave_up") and b.task(tid)["consecutive_failures"] == 0, diag
+    assert not b.events(tid, "gave_up") and b.task(tid)["status"] != "blocked", diag
