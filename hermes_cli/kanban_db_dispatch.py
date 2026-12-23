@@ -1742,6 +1742,34 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
+def _refuse_nonspawnable_profile(
+    conn: sqlite3.Connection, result: DispatchResult, task_id: str, assignee: str, dry_run: bool,
+) -> bool:
+    """True (spawn refused, evidence recorded) when the assignee is not a spawnable profile."""
+    # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
+    # would fail ``hermes -p <assignee>`` at startup and loop ready→crash→ready
+    # forever. Bucketed apart from skipped_unassigned: the operator cannot fix
+    # it by assigning a profile, and health telemetry suppresses "stuck" for it.
+    profile_exists = _profile_exists_fn()
+    if profile_exists is None or profile_exists(assignee):
+        return False
+    result.skipped_nonspawnable.append(task_id)
+    # Per-task diagnostic so ``show``/``tail`` name the missing profile instead of leaving
+    # the card in ``ready`` with zero board evidence (#122422). Unlike a respawn guard the
+    # condition never expires on its own, so write it once: a repeat only when something
+    # else happened on the card since (reassign, comment) — not one row per tick forever,
+    # and not one row per foreign home per tick on a shared board (#101015).
+    if not dry_run:
+        with _kb.write_txn(conn):
+            last = conn.execute(
+                "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+            if (last is None or last["kind"] != "skipped_nonspawnable"
+                    or last["payload"] != _kb._json_or_null({"assignee": assignee})):
+                _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
+    return True
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -1763,26 +1791,7 @@ def _dispatch_lane_task(
     skip is recorded on ``result``.
     """
     task_id = row["id"]
-    # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
-    # would fail ``hermes -p <assignee>`` at startup and loop ready→crash→ready
-    # forever. Bucketed apart from skipped_unassigned: the operator cannot fix
-    # it by assigning a profile, and health telemetry suppresses "stuck" for it.
-    profile_exists = _profile_exists_fn()
-    if profile_exists is not None and not profile_exists(assignee):
-        result.skipped_nonspawnable.append(task_id)
-        # Per-task diagnostic so ``show``/``tail`` name the missing profile instead of leaving
-        # the card in ``ready`` with zero board evidence (#122422). Unlike a respawn guard the
-        # condition never expires on its own, so write it once: a repeat only when something
-        # else happened on the card since (reassign, comment) — not one row per tick forever,
-        # and not one row per foreign home per tick on a shared board (#101015).
-        if not dry_run:
-            with _kb.write_txn(conn):
-                last = conn.execute(
-                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
-                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
-                if (last is None or last["kind"] != "skipped_nonspawnable"
-                        or last["payload"] != _kb._json_or_null({"assignee": assignee})):
-                    _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
+    if _refuse_nonspawnable_profile(conn, result, task_id, assignee, dry_run):
         return False
     # A card whose skills pins are ALL unresolvable on the assignee profile makes every
     # spawned worker exit ``KANBAN_SKILLS_UNAVAILABLE_EXIT_CODE`` before its first turn
