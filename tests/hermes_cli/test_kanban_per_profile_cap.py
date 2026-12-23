@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -31,6 +32,9 @@ def isolated_kanban_home_with_profiles(monkeypatch):
     # The module purge above discards the conftest's memory-sample neutralizer;
     # re-apply it so the host's live memory pressure cannot cap this tick.
     monkeypatch.setattr(kanban_db_dispatch, "_system_memory_sample", dict)
+    from hermes_cli import kanban_db_capacity_hold
+    monkeypatch.setattr(kanban_db_capacity_hold, "CAPACITY_FALLBACK_FILE",
+                        Path(test_home) / "no-agent-capacity-status.json")
     yield kanban_db
 
 

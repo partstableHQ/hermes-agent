@@ -87,7 +87,7 @@ def _write_fallback(
 def _make_pair(conn):
     """A sub-floor (p40) and an admitted (p90) ready card; returns both ids."""
     low = kb.create_task(conn, title="p40 card", assignee="alice", priority=40)
-    high = kb.create_task(conn, title="p90 card", assignee="alice", priority=90)
+    high = kb.create_task(conn, title="p80 card", assignee="alice", priority=80)
     return low, high
 
 

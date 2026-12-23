@@ -479,6 +479,22 @@ def _neutralize_kanban_memory_guard(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_kanban_capacity_fallback(tmp_path_factory, monkeypatch):
+    """Point the capacity hold's host sensor at a missing file for every test.
+
+    ``/run/agent-capacity-status.json`` reflects the live host load, so a test
+    that reads it passes or fails depending on how busy the machine is (same
+    reason as the memory guard above). Tests of the hold patch it themselves.
+    """
+    try:
+        from hermes_cli import kanban_db_capacity_hold as _kch
+    except Exception:
+        return
+    missing = tmp_path_factory.getbasetemp() / "no-agent-capacity-status.json"
+    monkeypatch.setattr(_kch, "CAPACITY_FALLBACK_FILE", missing)
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_git_safe_directory_read(request, monkeypatch):
     """Skip the ``git config --get-all safe.directory`` pre-read in ``noninteractive_git_env()``.
 
