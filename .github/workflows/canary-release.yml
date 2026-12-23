@@ -22,15 +22,17 @@ name: Canary Release
 # reports in the same run; a manual dispatch waits for every suite unless told not to.
 
 on:
-  schedule:
-    - cron: "41 6 * * *" # daily, 06:41 UTC
   workflow_dispatch:
     inputs:
       require_green:
-        description: Hold publication until every suite passes (the schedule never does)
+        description: Hold publication until every suite passes
         type: boolean
         default: true
 
+# DISABLED 2026-12-21 (CEO order): this repo is the partstableHQ fork, not upstream.
+# Scheduled/release triggers burned the hosted-minute budget (a scheduled run queued 64h+)
+# and run nothing useful here. Trigger reduced to manual workflow_dispatch only.
+# Undo: revert this commit.
 permissions:
   contents: write # tag push + release create/delete for prune
   actions: write # release.py dispatches the Stable Release pipeline on the canary tag

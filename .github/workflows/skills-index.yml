@@ -1,16 +1,11 @@
 name: Build Skills Index
 
-on:
-  schedule:
-    # Run twice daily: 6 AM and 6 PM UTC
-    - cron: "0 6,18 * * *"
-  workflow_dispatch: # Manual trigger
-  push:
-    branches: [main]
-    paths:
-      - "scripts/build_skills_index.py"
-      - ".github/workflows/skills-index.yml"
+on: workflow_dispatch
 
+# DISABLED 2026-12-21 (CEO order): this repo is the partstableHQ fork, not upstream.
+# Scheduled/release triggers burned the hosted-minute budget (a scheduled run queued 64h+)
+# and run nothing useful here. Trigger reduced to manual workflow_dispatch only.
+# Undo: revert this commit.
 permissions:
   contents: read
   actions: write # to trigger deploy-site.yml on schedule
