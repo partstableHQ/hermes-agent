@@ -74,6 +74,46 @@ def test_cli_dispatch_passes_max_in_progress_from_config(isolated_kanban_home, m
     assert captured.get("max_in_progress_per_profile") == 2
 
 
+
+@pytest.mark.parametrize(("cfg_max_spawn", "expected_spawns"), [(0, 0), (None, 1)])
+def test_cli_config_max_spawn_zero_is_a_pause(
+    isolated_kanban_home, all_assignees_spawnable, tmp_path, monkeypatch, cfg_max_spawn, expected_spawns,
+):
+    """``kanban.max_spawn: 0`` with no ``--max`` reaches dispatch_once as 0 and
+    spawns nothing; the fleet emergency stop writes exactly this key. Routing
+    the config value through ``_positive_int`` turned 0 into None (uncapped).
+    The unset row is the control: the same ready card spawns when no cap is set."""
+    from hermes_cli import kanban as kb_cli
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_capacity_hold as kch
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    # The fixture re-imported hermes_cli, so re-apply the suite's host-load
+    # neutralizers (tests/conftest.py) to the fresh modules dispatch uses.
+    monkeypatch.setattr(kch, "CAPACITY_FALLBACK_FILE", tmp_path / "no-agent-capacity-status.json")
+    monkeypatch.setattr(kbd, "_system_memory_sample", dict, raising=False)
+    kanban_cfg = {} if cfg_max_spawn is None else {"max_spawn": cfg_max_spawn}
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"kanban": kanban_cfg})
+    kb.init_db()
+    with kbc.connect() as conn:
+        kb.create_task(conn, title="card", assignee="worker-a")
+
+    captured: dict = {}
+    spawned: list[str] = []
+    real_dispatch_once = kbd.dispatch_once
+
+    def recording_dispatch_once(conn, **kwargs):
+        captured.update(kwargs)
+        kwargs.update(dry_run=False, spawn_fn=lambda task, _ws: spawned.append(task.id) or 4242)
+        return real_dispatch_once(conn, **kwargs)
+
+    monkeypatch.setattr(kbd, "dispatch_once", recording_dispatch_once)
+    kb_cli._cmd_dispatch(argparse.Namespace(dry_run=False, max=None, failure_limit=2, json=False))
+
+    assert captured.get("max_spawn") == cfg_max_spawn
+    assert len(spawned) == expected_spawns
+
 def test_cli_max_flag_overrides_config_max_spawn(isolated_kanban_home, monkeypatch):
     """--max on the CLI takes precedence over kanban.max_spawn in config.
     The CLI flag is the explicit operator signal; config is the default."""
