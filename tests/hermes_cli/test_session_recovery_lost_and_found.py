@@ -261,6 +261,38 @@ def test_unreadable_schema_without_cli_names_the_sqlite3_requirement(
     assert not output.exists()
 
 
+def test_unreadable_schema_wal_reset_vulnerable_cli_refusal_says_what_to_install(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A .recover-capable but WAL-reset-vulnerable CLI must be refused, naming the fixed version to install."""
+    source = _store_file(tmp_path / "schemaless")
+    output = tmp_path / "schemaless-recovered.db"
+    _make_schema_unreadable_source(source)
+
+    from persistence.sqlite.admin import _lost_and_found as laf
+
+    # The #100368 shell: the system sqlite3 has sqlite_dbpage (so .recover works) but its
+    # version is in the WAL-reset band. Only the host probes are stubbed; the real
+    # find_sqlite3_cli() records the refusal the recovery lane reports.
+    monkeypatch.setattr(laf.shutil, "which", lambda _: "/usr/bin/sqlite3")
+    monkeypatch.setattr(laf, "_cli_supports_recover", lambda _: True)
+    monkeypatch.setattr(laf, "_parse_sqlite3_cli_version", lambda _: (3, 45, 1))
+    with pytest.raises(SessionRecoverySourceError) as excinfo:
+        recover_session_database(
+            source,
+            output,
+            work_dir=tmp_path,
+            allow_partial=True,
+        )
+    message = str(excinfo.value)
+    assert "sessions" in message and "messages" in message
+    assert "not safe to use" in message
+    assert "3.45.1" in message
+    assert "Install a fixed sqlite3 CLI" in message
+    assert not output.exists()
+
+
 @pytest.mark.skipif(
     not HAVE_SQLITE3_CLI,
     reason="sqlite3 CLI not on PATH; .recover is a shell-only feature",
