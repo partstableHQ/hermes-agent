@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ipaddress
+import logging
 import math
 import os
 from pathlib import Path
@@ -12,6 +13,8 @@ from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from gateway.runtime_contract import RuntimeState
+
+logger = logging.getLogger(__name__)
 
 # Total startup deadline a client waits for a cold daemon. A cold boot imports the whole
 # runtime, seeds the skill library and warms the turn machinery: ~10-20 s on a loaded
@@ -347,10 +350,17 @@ def discover_gateway_endpoint(profile_home: str | Path, *, timeout: float = 2.0)
 
 
 def _update_fenced(homes) -> bool:
-    """True while an update owns the install, judged the way main's launchers and the Desktop
-    judge ``.hermes-update-in-progress``: a live (or still being written) marker, or a dead or
-    malformed one while the checkout lock is held (a killed update's tree still runs). A dead
-    marker over a free lock is a killed update: it never blocks a launch.
+    """True while an update owns the install (:func:`update_fence_age`)."""
+    return update_fence_age(homes) is not None
+
+
+def update_fence_age(homes) -> float | None:
+    """Seconds an update has owned the install (the newest claim's), ``None`` when none does.
+
+    Judged the way main's launchers and the Desktop judge ``.hermes-update-in-progress``: a live
+    (or still being written) marker, or a dead or malformed one while the checkout lock is held (a
+    killed update's tree still runs). A dead marker over a free lock is a killed update: it never
+    blocks a launch.
 
     Read-only: a client never clears the updater's fence; the launch-time reclaim
     (``update_lock.read_live_update``) and the next update remove a dead marker. A marker that
@@ -359,6 +369,7 @@ def _update_fenced(homes) -> bool:
     import time
     from hermes_cli import update_lock
 
+    ages = []
     for fence_home in homes:
         path = fence_home / update_lock.MARKER_NAME
         try:
@@ -366,25 +377,44 @@ def _update_fenced(homes) -> bool:
             if not raw:
                 # An exclusive first publish in flight (contract A3), not yet a dead claim.
                 if time.time() - path.stat().st_mtime < update_lock.EMPTY_MARKER_GRACE_SECONDS:
-                    return True
+                    ages.append(0.0)
+                    continue
         except FileNotFoundError:
             continue
         except OSError:
-            return True
+            ages.append(0.0)
+            continue
         if update_lock.judge_marker(raw)[0] in {"live", "ours"} or update_lock.checkout_lock_held():
-            return True
-    return False
+            ages.append(update_lock.marker_age(path, raw))
+    return min(ages, default=None)
 
 
-def _fenced_verdict(home: Path, timeout: float) -> GatewayDiscovery:
-    """What ensure answers while an update owns the install. The update's own drain
+def update_fences(observed: GatewayDiscovery, homes) -> bool:
+    """Whether the update fence keeps *observed* from a client. The update's own drain
     (``pause-for-update``) is a restart's after-turn wait whose owner may hold a turn parked on
-    approval/clarify, so it is handed out for clients to answer it (#139041). Discovery only:
-    nothing is started or replaced while fenced, and any other owner state stays ``update_paused``."""
+    approval/clarify, so it is handed out for clients to answer it (#139041). A ``ready`` owner is
+    withheld only until the update is overdue: a run that never settles must not make a gateway that
+    is serving read as draining. Attaching starts nothing, so one version still runs the profile."""
+    from hermes_cli.update_lock import PAUSE_OVERDUE_SECONDS
+    age = update_fence_age(homes)
+    if age is None or (observed.state == "draining" and attachable(observed)):
+        return False
+    return not (attachable(observed) and age >= PAUSE_OVERDUE_SECONDS)
+
+
+def _fenced_verdict(home: Path, homes, timeout: float) -> GatewayDiscovery:
+    """What ensure answers while an update owns the install. Discovery only: nothing is started or
+    replaced while fenced, and an owner :func:`update_fences` keeps back reads ``update_paused``."""
+    from hermes_cli.update_lock import PAUSE_OVERDUE_SECONDS
     observed = discover_gateway_endpoint(home, timeout=timeout)
-    if observed.state == "draining" and attachable(observed):
-        return observed
-    return GatewayDiscovery("draining", reason_code="update_paused")
+    # The update may have ended since the fence was read: an unattachable owner still asks for a retry.
+    withheld = not attachable(observed) or update_fences(observed, homes)
+    detail = None
+    if (age := update_fence_age(homes)) is not None and age >= PAUSE_OVERDUE_SECONDS:
+        detail = f"an update has held this install for {age / 60:.0f} min; run: hermes update --pause-status"
+        logger.warning("Update pause overdue: %s (%s)", detail,
+                       "no serving gateway to attach to" if withheld else "attaching to the serving gateway")
+    return GatewayDiscovery("draining", reason_code="update_paused", detail=detail) if withheld else observed
 
 
 _REPLACE_FAILED_DETAIL = "an older Hermes gateway still owns this profile after a stop; run: hermes gateway stop"
@@ -469,8 +499,9 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = 
     try:
         while True:
             # The install-root marker also covers profiles.
-            if _update_fenced({home, get_process_hermes_home(), get_default_hermes_root()}):
-                return _fenced_verdict(home, remaining(deadline))
+            fence_homes = {home, get_process_hermes_home(), get_default_hermes_root()}
+            if _update_fenced(fence_homes):
+                return _fenced_verdict(home, fence_homes, remaining(deadline))
             # Sampled before every probe, for the starts this call awaits (``waiting``: one it saw
             # pending, joined or started, multiplexer root included), so a probe that spent its whole
             # budget on a starved owner is still followed by a progress verdict. An owner never seen

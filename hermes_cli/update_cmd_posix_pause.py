@@ -602,11 +602,13 @@ def _relaunch_bare(entry: dict) -> int:
     is serving. A gateway already serving that home (an earlier attempt's) is adopted instead."""
     if (existing := _gateway_on_home(entry["home"], {int(entry["pid"])})) is not None:
         return existing
+    from hermes_cli.update_pause_record import install_root
     logs = Path(entry["home"]) / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     env = _bare_replay_env(entry["home"])
     with open(logs / "gateway-update-resume.log", "ab") as log:
-        proc = subprocess.Popen(list(entry["argv"]), env=env, stdin=subprocess.DEVNULL, stdout=log,
+        # In the checkout, like ``spawn_unmanaged_gateway``: its ``python -m hermes_cli.main`` imports only there.
+        proc = subprocess.Popen(list(entry["argv"]), env=env, cwd=install_root(), stdin=subprocess.DEVNULL, stdout=log,
                                 # detached-spawn: ok — resumes the paused gateway after an update; it must outlive the updater
                                 stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
     deadline = time.monotonic() + _READY_TIMEOUT_S

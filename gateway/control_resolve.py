@@ -123,7 +123,7 @@ def resolve_profile(home: str, *, identify: Callable[[], dict[str, Any]], own_ho
                     "ws_url": gateway_ws_target(verdict.endpoint, "")[0],
                     "ws_protocol": GATEWAY_WS_PROTOCOL, "ticket_protocol_prefix": GATEWAY_WS_TICKET_PREFIX}
     return {"resolve_protocol": RESOLVE_PROTOCOL, "state": verdict.state, "reason_code": verdict.reason_code,
-            "detail": verdict.detail, "attachable": ok, "update_fenced": runtime._update_fenced(fence_homes),
+            "detail": verdict.detail, "attachable": ok, "update_fenced": runtime.update_fences(verdict, fence_homes),
             "control": control, "message": None if ok else failure_message(verdict), "endpoint": endpoint,
             "install_code_sha": _install_code_sha()}
 

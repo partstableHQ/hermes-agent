@@ -42,8 +42,15 @@ class _DeadWorker:
     """``KANBAN_SKILLS_UNAVAILABLE_EXIT_CODE``: the card's pinned skills never resolve on
     its assignee profile — trips the breaker on this first occurrence too (t_650419a5)."""
 
+    infrastructure: bool = False
+    """``KANBAN_OWNER_DRAINING_EXIT_CODE``: the profile owner was draining, so the card is handed
+    back like a spawn the host refused (#114720): never counted, retries spaced by
+    ``check_respawn_guard``'s ``infrastructure_cooldown``."""
+
     @property
     def run_outcome(self) -> str:
+        if self.infrastructure:
+            return "spawn_failed"
         # Rollback-tolerant (see ``rate_limited``): the ``rate_limited`` branch
         # is dead since the 2026-12-20 refusal-as-failure flip — refusals
         # record as ``crashed``.
@@ -132,6 +139,15 @@ def _classify_dead_worker_exit(
             f"pid {pid} exited rate-limited (quota wall, exit {code}) — provider refusal counts as a failure (CEO reset 2026-12-20)",
             "crashed",
             {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "provider_refusal": True},
+        )
+    if kind == "owner_draining":
+        return _DeadWorker(
+            kind, code,
+            f"pid {pid} handed the card back (exit {code}): the profile's gateway was still draining — "
+            "not charged to the card; see `hermes update --pause-status`.",
+            "spawn_failed",
+            {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "infrastructure": True},
+            infrastructure=True,
         )
     if kind == "terminal_provider":
         # The worker classified its own provider failure as unhealable (credential

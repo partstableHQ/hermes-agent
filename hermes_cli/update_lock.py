@@ -43,6 +43,10 @@ logger = logging.getLogger(__name__)
 # ceiling is the only way such a marker self-heals. A v2 owner is live for as long as it runs.
 UPDATE_MARKER_MAX_AGE_SECONDS = 20 * 60
 
+# An update that has held the install this long is overdue: clients are handed a gateway that is
+# serving instead of ``update_paused``, and a set still owed its restart is reported as an alert.
+PAUSE_OVERDUE_SECONDS = 15 * 60
+
 # Clock skew allowed between a recorded and a probed process creation time (C1 rule 3).
 CREATE_TIME_TOLERANCE_SECONDS = 2.0
 # Our own creation time re-probed by the same clock: only the marker's 3-decimal rounding differs,
@@ -697,6 +701,18 @@ def judge_marker(raw: bytes, world: _World | None = None) -> tuple[str, int | No
     ours = (marker.pid == w.pid and marker.owner_live(w)) \
         or (marker.delegate_pid == w.pid and marker.delegate_live(w))
     return ("ours" if ours else "live"), owner, marker.run
+
+
+def marker_age(path: Path, raw: bytes) -> float:
+    """Seconds since the update behind marker bytes *raw* started; a marker that names no start
+    (malformed) ages from its last write."""
+    marker = _parse_marker(raw)
+    if marker.started_at is not None:
+        return max(marker.age(), 0.0)
+    try:
+        return max(time.time() - path.stat().st_mtime, 0.0)
+    except OSError:
+        return 0.0
 
 
 def _release_decision(raw: bytes, world: _World | None = None) -> tuple[str, bytes | None]:

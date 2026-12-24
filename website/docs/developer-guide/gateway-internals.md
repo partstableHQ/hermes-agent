@@ -508,7 +508,7 @@ a trailing separator is refused as invalid parameters. Symlinks in it are resolv
 | `resolve_protocol` | `1` |
 | `state`, `reason_code`, `detail` | The discovery verdict: `ready`, `draining`, `starting`, `absent`, `inaccessible`, `incompatible` or `conflict`, with its bounded code and remedy |
 | `attachable` | `ready`, or a restart's after-turn wait (`draining`/`restart_wait`) |
-| `update_fenced` | An update owns the install. `hermes gateway attach --start` would not return this verdict as it is, so a client that wants to start goes through the CLI |
+| `update_fenced` | An update owns the install and withholds this verdict (a `ready` owner only until the update is overdue, `update_lock.PAUSE_OVERDUE_SECONDS`). `hermes gateway attach --start` would not return this verdict as it is, so a client that wants to start goes through the CLI |
 | `control` | `self` (this is the profile's own socket), `host` (the multiplexer answering for a profile it may serve) or `null` (a home outside this gateway's root) |
 | `message` | When not attachable: the `gateway <state>: <reason>` lines `attach --json` prints |
 | `endpoint` | `null`, or `attach --json`'s `endpoint` plus `ws_url`, `ws_protocol` and `ticket_protocol_prefix` |

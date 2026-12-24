@@ -25,6 +25,16 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
             "profiles with its supervisor and running code version, and how "
             "each will be restarted. Read-only; safe on a live fleet.")
     update_parser.add_argument(
+        "--pause-status", action="store_true", default=False,
+        help="Show whether an update holds this install and which gateways it paused are still owed a "
+            "restart, then exit: 0 when nothing is wrong, 1 when a pause is overdue. Read-only.")
+    update_parser.add_argument(
+        "--settle-pause", action="store_true", default=False,
+        help="Settle a pause a finished or killed update left behind: restart what it stopped, and let go of "
+            "what cannot start. Refused while an update still runs; never touches a running gateway.")
+    update_parser.add_argument(
+        "--json", action="store_true", default=False, help="Machine-readable output for --pause-status / --settle-pause.")
+    update_parser.add_argument(
         "--list-venv-holders", action="store_true", default=False,
         help="Print the processes the Windows venv-holder guard would refuse on as a JSON list "
             "[{pid, exe, argv, kind}] and exit: 0 when the venv is free, 3 when holders are present. "

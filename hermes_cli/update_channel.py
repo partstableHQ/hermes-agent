@@ -333,6 +333,9 @@ def handle_metadata_args(args, project_root: Path) -> bool:
     if getattr(args, "install_id", False):
         print(install_id(project_root))
         return True
+    if getattr(args, "pause_status", False) or getattr(args, "settle_pause", False):
+        from hermes_cli.update_pause_status import run
+        raise SystemExit(run(settle=getattr(args, "settle_pause", False), as_json=getattr(args, "json", False)))
     channel = getattr(args, "set_channel", None)
     if channel is None:
         return False
