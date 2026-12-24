@@ -31,6 +31,11 @@ def owner_restarting(exc) -> bool:
     return isinstance(exc, GatewayUnavailableError) and exc.state == 'draining'
 
 
+class OwnerStillDraining(GatewayClientError):
+    """The owner was still draining when a machine client's wait ran out: the host's condition, not
+    the card's, so the Kanban worker is handed back instead of booked as a crash."""
+
+
 def restartable(exc) -> bool:
     """False when *exc* is the owner's own final answer; True for a restarting owner or a lost transport."""
     if isinstance(exc, GatewayRPCError):

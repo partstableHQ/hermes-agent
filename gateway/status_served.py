@@ -18,6 +18,19 @@ def local_liveness_pid(liveness: Any) -> Optional[int]:
     return None if liveness.source == "health" else liveness.pid
 
 
+def bare_gateway_runs_on_home(command: str, pid: int, profile_home: Path) -> bool:
+    """A gateway argv that names no profile and no home (``spawn_unmanaged_gateway`` passes a
+    ``<root>/profiles/<name>`` home by environment alone): the process's launch environment decides,
+    as in ``hermes_cli.gateway._scan_gateway_pids``. Unreadable proves nothing."""
+    from gateway import status
+    from hermes_cli.dashboard_procs import _hermes_home_for_pid
+    if (status.profile_flag_value(command) is not None
+            or status.hermes_home_assignments(command.lower().replace("\\", "/"))):
+        return False
+    home = _hermes_home_for_pid(pid)
+    return home is not None and status._same_hermes_home(home, profile_home)
+
+
 def served_profile_runtime(
     home: Path, own_runtime: Optional[dict[str, Any]], *, gateway_pid: Optional[int] = None
 ) -> Optional[dict[str, Any]]:

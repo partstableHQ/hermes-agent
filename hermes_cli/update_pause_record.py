@@ -786,13 +786,14 @@ def record_pause(token: dict, adopted: dict | None, claims: list[Path]) -> dict:
     if adopted is not None:
         merge_into(token, adopted)
     stamp_tree(token)
+    token.setdefault("paused_at", int(time.time()))
     token.setdefault("stop_requested", [])
     write(token, owner=identity())
     release_claims(claims)
     return token
 
 
-_CARRIED = ("pause_id", "baselines", "identities", "stop_requested", "stop_sent", "stopper_pid",
+_CARRIED = ("pause_id", "paused_at", "baselines", "identities", "stop_requested", "stop_sent", "stopper_pid",
             "stop_markers", "absorbed")
 
 
@@ -916,6 +917,8 @@ def merge_into(token: dict | None, adopted: dict) -> dict:
     obligation id (and every id it absorbed) is recorded so a leftover copy is never resumed twice."""
     token = token if token is not None else {"resume_needed": True, "profiles": {}, "unmapped_pids": [], "unmapped": []}
     token["resume_needed"] = True
+    if adopted.get("paused_at"):  # the debt is as old as its oldest pause
+        token["paused_at"] = min(adopted["paused_at"], token.get("paused_at") or adopted["paused_at"])
     # Every pause keeps its own tree evidence: the adopted baseline stops this run's stamp from
     # certifying what a killed update left half-written as "dirty before the pause", and this
     # run's own baseline still guards the HEAD a killed update moved to.
@@ -962,7 +965,7 @@ def _has_work(token: dict) -> bool:
                 or token.get("services") or token.get("posix_units") or token.get("cold_start_if_installed") or token.get("cold_start_profiles"))
 
 
-def _resume_claimed(claim_path: Path, body: dict) -> None:
+def _resume_claimed(claim_path: Path, body: dict, *, settle: bool = False) -> None:
     """Resume under the checkout lock, so no update mutates the tree between the gate and the
     verified start; an update that took the checkout after our claim gets the set back untouched."""
     from hermes_cli.update_lock import UpdateLock
@@ -972,17 +975,21 @@ def _resume_claimed(claim_path: Path, body: dict) -> None:
             _atomic_write(claim_path, {**(read(claim_path) or body), "claimer": UNOWNED})
         return
     try:
-        _resume_fenced(claim_path, body)
+        _resume_fenced(claim_path, body, settle=settle)
     finally:
         fence.release()
 
 
-def _resume_fenced(claim_path: Path, body: dict) -> None:
+def _resume_fenced(claim_path: Path, body: dict, *, settle: bool = False) -> None:
+    """*settle* (``hermes update --settle-pause``): retry at once, and let go of what still fails to
+    start. Never of a draining process, nor of a set held back for a checkout that is not whole."""
     with _mutex():
         # A live consumer may have checkpointed after claim() returned its snapshot.
         body = read(claim_path) or body
         token = drop_never_stopped(dict(body["token"]))
         draining = split_draining(token)
+    if settle:
+        token.pop("relaunch_retry", None)
     _hold_backing_off(token, draining)
     attempted = _relaunch_keys(token)
     token.update(resume_needed=True, recovery=True)
@@ -998,6 +1005,8 @@ def _resume_fenced(claim_path: Path, body: dict) -> None:
     except Exception as exc:  # health: allow BLE001 -- recovery boundary: any resume error is reported and the claim handed back (finally), never raised into the launch
         print(f"  ⚠ Could not restart every paused gateway: {exc}. Run `hermes update` or "
               "`hermes gateway start`.", file=sys.stderr)
+        if settle:
+            _let_go(token)
     finally:
         _back_off_unready(token, attempted, draining)
         _hand_back(claim_path, body, token, draining)
@@ -1048,6 +1057,27 @@ def _back_off_unready(token: dict, attempted: set[str], held: dict) -> None:
     token["relaunch_retry"] = {key: state for key, state in retry.items() if key in owed}
 
 
+def owed_names(token: dict) -> list[str]:
+    """What the set still owes a restart, as an operator would name it."""
+    return ([f"profile {name}" for name in {**(token.get("profiles") or {}), **(token.get("cold_start_profiles") or {})}]
+            + [f"gateway for {u.get('home')} (was PID {u.get('pid')})" for u in token.get("unmapped") or [] if u.get("argv")]
+            + [str(u.get("unit") or u.get("label")) for u in token.get("posix_units") or []]
+            + [str(service) for service in token.get("services") or []])
+
+
+def _let_go(token: dict) -> None:
+    """Forget the restart debt of every entry that just failed to start. Nothing is started or
+    stopped here, so no second copy can appear."""
+    for name in owed_names(token):
+        print(f"  ✗ {name}: not restarted, no longer owed; start it with `hermes gateway start` "
+              "(`-p <profile>` for a named one)", file=sys.stderr)
+    for key in ("profiles", "cold_start_profiles"):
+        token[key] = {}
+    for key in ("unmapped", "unmapped_pids", "posix_units", "services"):
+        token[key] = []
+    token.update(cold_start_if_installed=False, resume_needed=False)
+
+
 def _hand_back(claim_path: Path, body: dict, token: dict, draining: dict) -> None:
     """Retire the claim when nothing is owed; else hand it back unowned for the next launch — this
     launch may live for hours (a chat) — which retries at once, except a relaunch that did not
@@ -1073,11 +1103,15 @@ def recover(argv: list[str] | None = None) -> None:
     command = command_argv(list(sys.argv[1:] if argv is None else argv))
     if command[:1] == ["update"] or command[:2] == ["gateway", "run"]:
         return  # the update adopts it itself; a booting gateway must not block on its siblings
+    path = record_path()
     try:
         retire_redundant()
         for src, _body in orphans():
             won = claim(src)
             if won is not None:
                 _resume_claimed(*won)
+        if path.exists() or _claims(path):
+            from hermes_cli.update_pause_status import warn_overdue
+            warn_overdue()
     except Exception as exc:  # health: allow BLE001 -- never brick a launch on recovery; the record stays for the next one
         print(f"  ⚠ Paused-gateway recovery skipped: {exc}", file=sys.stderr)

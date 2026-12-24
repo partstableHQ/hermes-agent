@@ -26,7 +26,7 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
-from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+from hermes_cli.quiet_single_query import KANBAN_OWNER_DRAINING_EXIT_CODE, KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 
@@ -210,15 +210,12 @@ def _classify_worker_exit(pid: int) -> tuple[str, Optional[int]]:
 
 def _exit_code_kind(code: int) -> tuple[str, int]:
     """``(kind, code)`` for a worker's exit code, however it was observed."""
-    if code == 0:
-        return ("clean_exit", 0)
-    if code == _kb.KANBAN_RATE_LIMIT_EXIT_CODE:
-        return ("rate_limited", code)
-    if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
-        return ("terminal_provider", code)
-    if code == _kb.KANBAN_SKILLS_UNAVAILABLE_EXIT_CODE:
-        return ("skills_unavailable", code)
-    return ("nonzero_exit", code)
+    return ({
+        0: "clean_exit", _kb.KANBAN_RATE_LIMIT_EXIT_CODE: "rate_limited",
+        _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE: "terminal_provider",
+        _kb.KANBAN_SKILLS_UNAVAILABLE_EXIT_CODE: "skills_unavailable",
+        KANBAN_OWNER_DRAINING_EXIT_CODE: "owner_draining",
+    }.get(code, "nonzero_exit"), code)
 
 
 _EXIT_TRAILER_RE = re.compile(
@@ -1019,7 +1016,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "outcome": dead.run_outcome,
                 "retry_status": retry_status,
             })
-            if dead.rate_limited or dead.protocol_violation:
+            if dead.rate_limited or dead.protocol_violation or dead.infrastructure:
                 # Stamp last_failure_error WITHOUT touching ``consecutive_failures``
                 # for the board UI and the retry worker (``check_respawn_guard``
                 # judges a rate-limited run by its outcome, not this text); a
@@ -1031,7 +1028,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 )
             if dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
-            else:
+            elif not dead.infrastructure:  # handed back: neither a crash nor a charge
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
     return sweep

@@ -28,6 +28,9 @@ _MAX_QUIET_NOTIFY_ROUNDS = 8
 # instead, so a clean exit without a terminal board call is booked as the same protocol violation
 # (and a 75 as the same rate-limit requeue) whichever process notices the death.
 KANBAN_WORKER_EXIT_TRAILER = "[kanban-worker-exit] rc="
+# "The profile owner was still draining when the wait ran out" (an update pause, a restart): the
+# dispatcher requeues the card without charging it. The next free code after 79 (skills unavailable).
+KANBAN_OWNER_DRAINING_EXIT_CODE = 80
 
 
 def exit_single_query(code: int) -> None:

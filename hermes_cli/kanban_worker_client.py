@@ -20,7 +20,8 @@ from typing import Optional
 # and a failed exit here spends the card's failure budget and lets the owner end the turn. Asking
 # again is safe: ``kanban.run`` is idempotent per attempt and ``prompt.receipt`` is a read.
 # ``OWNER_WAIT_S`` is the longest the owner may stay silent between answers before the worker
-# gives up (the first ``kanban.run`` answer has its own wait, ``admission_answer_budget``).
+# gives up (the first ``kanban.run`` answer has its own wait, ``admission_answer_budget``). An owner
+# still draining then hands the card back (``KANBAN_OWNER_DRAINING_EXIT_CODE``) instead of crashing it.
 OWNER_WAIT_S = 180.0
 # Past the board lock wait: the owner's session setup and receipt before and after the write.
 ADMISSION_ANSWER_MARGIN_S = 60.0
@@ -49,7 +50,7 @@ class _Claim:
 async def run(params, board_db):
     from agent.retry_utils import jittered_backoff
     from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
-    from hermes_cli.gateway_owner_restart import restartable
+    from hermes_cli.gateway_owner_restart import OwnerStillDraining, owner_restarting, restartable
     from websockets.exceptions import WebSocketException
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
         raise GatewayClientError('Kanban requires the assigned local profile owner')
@@ -85,7 +86,8 @@ async def run(params, board_db):
                 status = getattr(getattr(exc, 'response', None), 'status_code', None)
                 detail = exc if isinstance(exc, GatewayClientError) else type(exc).__name__ + (
                     f' (HTTP {status})' if status else '')
-                raise GatewayClientError(f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}') from exc
+                failure = OwnerStillDraining if owner_restarting(exc) else GatewayClientError
+                raise failure(f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}') from exc
         else:
             return _exit_code(receipt, params, board_db)
         failures = 1 if claim.answered != seen else failures + 1
@@ -170,8 +172,11 @@ def _submit():
             os.environ.pop(key, None)
         return asyncio.run(run(params, board_db))
     except (KeyError, ValueError, OSError) as exc:
-        print(f'Kanban owner refused: {exc}', file=sys.stderr)
-        return 1
+        from hermes_cli.gateway_owner_restart import OwnerStillDraining
+        from hermes_cli.quiet_single_query import KANBAN_OWNER_DRAINING_EXIT_CODE
+        handed_back = isinstance(exc, OwnerStillDraining)
+        print(f"Kanban owner {'draining, card handed back' if handed_back else 'refused'}: {exc}", file=sys.stderr)
+        return KANBAN_OWNER_DRAINING_EXIT_CODE if handed_back else 1
 
 
 if __name__ == '__main__':

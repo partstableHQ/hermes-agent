@@ -750,17 +750,17 @@ def _record_matches_live_gateway_pid(
     record: dict[str, Any], pid: int, *, expected_home: Optional[Path] = None
 ) -> bool:
     """True when a live PID still identifies as this gateway record. The live command line wins (a
-    stale record's argv must not make a recycled PID count as a gateway; with ``expected_home`` it
-    must also belong to that profile — or serve it as the host multiplexer); unreadable cmdline
-    (Windows/EACCES) -> persisted record."""
+    stale record's argv must not vouch for a recycled PID; ``expected_home``: it must also belong to
+    that profile, or serve it as host multiplexer); unreadable (Windows/EACCES) -> persisted record."""
     live_cmdline = _read_process_cmdline(pid)
     if not live_cmdline:
         return _record_looks_like_gateway(record)
     if not looks_like_gateway_runtime_command_line(live_cmdline):
         return False
-    if expected_home is not None and _host_gateway_serves_home(pid, expected_home):
-        return True
-    return expected_home is None or _command_line_belongs_to_profile(live_cmdline, expected_home)
+    from gateway.status_served import bare_gateway_runs_on_home
+    return (expected_home is None or _host_gateway_serves_home(pid, expected_home)
+            or _command_line_belongs_to_profile(live_cmdline, expected_home)
+            or bare_gateway_runs_on_home(live_cmdline, pid, expected_home))
 
 
 def _record_argv() -> list[str]:

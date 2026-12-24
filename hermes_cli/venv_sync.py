@@ -162,7 +162,7 @@ _METADATA_FLAGS = frozenset({"-h", "--help", "-V", "--version"})
 
 def _is_read_only_gateway_status(command: list[str]) -> bool:
     """Whether *command* is the recovery diagnostic that must not run an update tail."""
-    return command[:2] == ["gateway", "status"]
+    return command[:2] == ["gateway", "status"] or (command[:1] == ["update"] and "--pause-status" in command)
 
 
 def completion_pending_path(project_root: Path) -> Path:
@@ -430,7 +430,7 @@ def _tree_matches_completed_stamp(root: Path) -> bool:
 
 
 # `hermes update` flags that report and exit without changing anything (subcommands/update.py).
-_REPORT_ONLY_UPDATE_FLAGS = frozenset({"--check", "--plan", "--list-venv-holders"})
+_REPORT_ONLY_UPDATE_FLAGS = frozenset({"--check", "--plan", "--list-venv-holders", "--pause-status"})
 
 
 def _may_retry_completion(root: Path, command: list[str], *, current: bool) -> bool:
