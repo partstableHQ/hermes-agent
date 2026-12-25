@@ -104,6 +104,9 @@ class Board:
             # HOME's own state.db; the whole tree is under ``root`` (asserted below), so let workers
             # open their real session store.
             "HERMES_STATE_DB_GUARD_BYPASS": "1",
+            # A module-scoped flow builds this env before the conftest's per-test pin exists, so pin
+            # the fleet safeguard gate off here too, or the host's live seat caps throttle the ticks.
+            "FLEET_SAFEGUARD_CONFIG": str(self.root / "no-fleet-safeguard.json"),
             **FAST_ENV, **self.env_extra,
         })
         assert env["HERMES_HOME"].startswith(str(self.root))

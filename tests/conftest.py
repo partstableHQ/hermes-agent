@@ -495,6 +495,19 @@ def _neutralize_kanban_capacity_fallback(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_fleet_safeguard_config(tmp_path, monkeypatch):
+    """Point the dispatcher's fleet safeguard gate at a missing config for every test.
+
+    Unset, ``FLEET_SAFEGUARD_CONFIG`` falls back to the fleet box's live file,
+    whose seat caps would then throttle a test's dispatch only on hosts that
+    carry it. A missing file disables the gate. Set in the env, not patched, so
+    child processes a test spawns inherit it; module-scoped e2e flows run before
+    this fixture, so the e2e kanban harness pins the same path itself.
+    """
+    monkeypatch.setenv("FLEET_SAFEGUARD_CONFIG", str(tmp_path / "no-fleet-safeguard.json"))
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_git_safe_directory_read(request, monkeypatch):
     """Skip the ``git config --get-all safe.directory`` pre-read in ``noninteractive_git_env()``.
 
