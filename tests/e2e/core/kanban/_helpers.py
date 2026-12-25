@@ -130,6 +130,11 @@ class Board:
         return self.cli_json("create", title, "--assignee", "default", *extra)["id"]
 
     def dispatch(self, *extra: str) -> dict:
+        # A fresh clear primary guard keeps the child off the host's /run capacity sensor, which
+        # holds every P<80 card while a fleet box is busy. Rewritten per tick so it never goes stale.
+        hold = self.hermes_home / "kanban" / "dispatch-hold.json"
+        hold.parent.mkdir(parents=True, exist_ok=True)
+        hold.write_text('{"held": false, "reason": "e2e harness"}\n', encoding="utf-8")
         res = self.cli_json("dispatch", *extra)
         for tid in [s["task_id"] for s in res.get("spawned", [])]:
             pid = self.task(tid)["worker_pid"]
