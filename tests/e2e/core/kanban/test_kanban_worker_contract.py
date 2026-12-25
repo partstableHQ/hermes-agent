@@ -3,8 +3,10 @@
 * ``kanban_complete(artifacts=[...])``: a declared file inside the task workspace is staged as a
   ``task_attachments`` row; a declared file OUTSIDE the workspace must be reported (attached or the
   completion refused), never silently dropped while the card reads as delivered (#120647).
-* ``--skill`` pins: a pin that resolves reaches the model on the worker's first request; a pin that
-  no longer resolves must not kill the dispatcher-owned worker before its session starts (#119619).
+* ``--skill`` pins: a pin that resolves reaches the model on the worker's first request; a card
+  whose pins ALL stopped resolving is held ``ready`` by the dispatcher's spawn gate (one
+  ``skipped_skills_unavailable`` event, no worker, no crash booking) and runs the moment the skill
+  is back (#119619: never a worker that dies before its session, never a crash-requeue wall).
 
 Verdicts come from kanban.db rows, files on disk and the provider's request log.
 """
@@ -31,13 +33,9 @@ pytestmark = [
 KNOWN: dict[str, tuple[str, str]] = {
     "outside": (r"card done with its declared outside-workspace artifact never attached",
                 "#120647 kanban_complete artifact outside the workspace is silently never attached"),
-    "test_worker_with_unresolvable_pinned_skill_still_starts_its_session": (
-        r"worker died before its session \(exits=",
-        "#119619 dispatcher-owned worker with a stale --skill pin exits rc=1 before its session"),
 }
 
 _TASK_RE = re.compile(r"work kanban task (t_[0-9a-f]+)")
-_EXIT_RE = re.compile(r"\[kanban-worker-exit\] rc=(-?\d+)")
 _REFUSAL_KIND_RE = re.compile(r"block|refus|reject|artifact|violation")
 SKILL_MARK = "E2E_PINNED_SKILL_BODY_7f3a"
 
@@ -163,7 +161,7 @@ def test_worker_with_resolvable_pinned_skill_sees_it_on_first_request(tmp_path) 
             board.kill_workers()
 
 
-def test_worker_with_unresolvable_pinned_skill_still_starts_its_session(tmp_path) -> None:
+def test_worker_with_unresolvable_pinned_skill_is_held_ready_until_it_resolves(tmp_path) -> None:
     with FakeLLMServer(_completing_responder) as srv:
         board = Board(tmp_path, srv.base_url)
         try:
@@ -171,16 +169,20 @@ def test_worker_with_unresolvable_pinned_skill_still_starts_its_session(tmp_path
             tid = board.create("stale pin card", "--skill", "e2e-archived")
             # The operator removes the skill after the pin was written.
             shutil.rmtree(board.hermes_home / "skills" / "e2e-archived")
+            for _ in range(2):
+                board.dispatch()
+            # Held, not crashed: no worker, no run, no model call, and one self-describing refusal
+            # however many ticks pass (write-once evidence, not a retry wall).
+            task = board.task(tid)
+            assert task["status"] == "ready" and not task["worker_pid"], board.diag(tid)
+            assert not board.runs(tid) and not task["consecutive_failures"], board.diag(tid)
+            assert not srv.main_requests(), srv.main_requests()
+            refusals = board.events(tid, "skipped_skills_unavailable")
+            assert [e["payload"]["missing"] for e in refusals] == [["e2e-archived"]], board.diag(tid)
+            # The skill lands again: the very next tick spawns it, no unblock needed.
+            _seed_skill(board, "e2e-archived")
             _run_one_card(board, tid)
-            log = wait_until(lambda: board.worker_log(tid), 10, "worker log")
-            exits = [int(rc) for rc in _EXIT_RE.findall(log)]
-            # The bug's own signature: no model call at all, and the worker died of the stale pin
-            # (nonzero exit trailer, or its log names the missing skill). Anything else stays red.
-            with known_gate(KNOWN, "test_worker_with_unresolvable_pinned_skill_still_starts_its_session",
-                            raises=KnownGap):
-                if not srv.main_requests() and ((exits and exits[-1] != 0) or "e2e-archived" in log):
-                    raise KnownGap(f"worker died before its session (exits={exits}); board:\n{board.diag(tid)}")
-            assert SKILL_MARK not in str(srv.main_requests()[0]["messages"]), "removed skill still loaded"
+            assert SKILL_MARK in str(srv.main_requests()[0]["messages"]), "restored skill never reached the model"
             assert board.task(tid)["status"] == "done", board.diag(tid)
         finally:
             board.kill_workers()
