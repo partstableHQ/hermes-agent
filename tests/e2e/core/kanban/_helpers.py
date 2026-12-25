@@ -104,6 +104,9 @@ class Board:
             # HOME's own state.db; the whole tree is under ``root`` (asserted below), so let workers
             # open their real session store.
             "HERMES_STATE_DB_GUARD_BYPASS": "1",
+            # A module-scoped flow builds this env before the conftest's per-test pin exists, so pin
+            # the fleet safeguard gate off here too, or the host's live seat caps throttle the ticks.
+            "FLEET_SAFEGUARD_CONFIG": str(self.root / "no-fleet-safeguard.json"),
             **FAST_ENV, **self.env_extra,
         })
         assert env["HERMES_HOME"].startswith(str(self.root))
@@ -127,6 +130,11 @@ class Board:
         return self.cli_json("create", title, "--assignee", "default", *extra)["id"]
 
     def dispatch(self, *extra: str) -> dict:
+        # A fresh clear primary guard keeps the child off the host's /run capacity sensor, which
+        # holds every P<80 card while a fleet box is busy. Rewritten per tick so it never goes stale.
+        hold = self.hermes_home / "kanban" / "dispatch-hold.json"
+        hold.parent.mkdir(parents=True, exist_ok=True)
+        hold.write_text('{"held": false, "reason": "e2e harness"}\n', encoding="utf-8")
         res = self.cli_json("dispatch", *extra)
         for tid in [s["task_id"] for s in res.get("spawned", [])]:
             pid = self.task(tid)["worker_pid"]
