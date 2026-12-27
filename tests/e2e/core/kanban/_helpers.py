@@ -28,6 +28,39 @@ FAST_ENV = {
     "HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS": "0",
 }
 
+# Quiet-box cap for one real ``hermes chat -q`` worker to boot, run and exit.
+WORKER_EXIT_BASE_S = 90.0
+# Load pressure (load average per core) at which the cap stops growing.
+WORKER_EXIT_MAX_PRESSURE = 6.0
+
+
+def worker_exit_timeout() -> float:
+    """Load-tolerant default for ``Board.wait_worker_exit``.
+
+    A worker is a real child: full interpreter boot plus the CLI import chain,
+    and CI skips ``tests/e2e``, so these files run only on the busiest box we
+    own — where load regularly sits at 40-60 on 12 cores. There a fixed 90 s
+    cap times out with an empty worker log on tests that are otherwise green
+    (observed on untouched tests too). Scale the quiet-box cap with observed
+    load pressure — 1x at <=1 load/core, clamped at 6x — and let
+    ``HERMES_TEST_WORKER_EXIT_TIMEOUT_S`` pin it, matching the runner's
+    ``HERMES_TEST_*`` env convention.
+    """
+    override = os.environ.get("HERMES_TEST_WORKER_EXIT_TIMEOUT_S")
+    if override:
+        try:
+            return float(override)
+        except ValueError:
+            pass
+    try:
+        load1, _, load15 = os.getloadavg()
+    except (AttributeError, OSError):  # not UNIX: keep the quiet-box cap
+        return WORKER_EXIT_BASE_S
+    cores = os.cpu_count() or 1
+    pressure = min(WORKER_EXIT_MAX_PRESSURE,
+                   max(1.0, (load1 + load15) / (2.0 * cores)))
+    return WORKER_EXIT_BASE_S * pressure
+
 
 def wait_until(pred: Callable[[], Any], timeout: float, what: str, interval: float = 0.1) -> Any:
     deadline = time.monotonic() + timeout
@@ -186,7 +219,9 @@ class Board:
         hits = list(self.hermes_home.rglob(f"{tid}.log"))
         return hits[0].read_text(encoding="utf-8", errors="replace") if hits else ""
 
-    def wait_worker_exit(self, tid: str, pid: int, timeout: float = 90.0) -> None:
+    def wait_worker_exit(self, tid: str, pid: int, timeout: Optional[float] = None) -> None:
+        if timeout is None:
+            timeout = worker_exit_timeout()
         wait_until(lambda: not pid_alive(pid), timeout,
                    f"worker {pid} of {tid} to exit; log tail:\n{self.worker_log(tid)[-2000:]}")
 
